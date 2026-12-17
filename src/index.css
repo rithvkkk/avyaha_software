@@ -1,0 +1,140 @@
+@import "tailwindcss";
+
+@theme {
+  --color-brand-gold: #C5A04A;
+  --color-brand-antique: #B59652;
+  --color-brand-gold-deep: #9F7E34;
+  --color-brand-gold-tint: #F7F1E1;
+  --color-brand-ivory: #FAF8F2;
+  --color-brand-white: #FFFFFF;
+  --color-brand-charcoal: #252525;
+  --color-brand-navy: #172438;
+  --color-brand-beige: #EDE6D8;
+  --color-brand-grey: #F4F4F2;
+  --color-brand-border: #E5DEC9;
+  --font-display: "Playfair Display", Georgia, "Times New Roman", serif;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+@layer base {
+  :root {
+    --brand-gold: #C5A04A;
+    --brand-gold-antique: #B59652;
+    --brand-gold-deep: #9F7E34;
+    --brand-gold-tint: #F7F1E1;
+    --brand-ivory: #FAF8F2;
+    --brand-white: #FFFFFF;
+    --brand-charcoal: #252525;
+    --brand-navy: #172438;
+    --brand-beige: #EDE6D8;
+    --brand-grey: #F4F4F2;
+    --brand-border: #E5DEC9;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--brand-ivory);
+    color: var(--brand-charcoal);
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+    font-family: var(--font-sans);
+  }
+
+  input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+  select,
+  textarea {
+    border-color: #DCD3BE;
+    background-color: #FFFFFF;
+    color: #252525;
+    transition: border-color 150ms ease, box-shadow 150ms ease;
+  }
+
+  input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):focus,
+  select:focus,
+  textarea:focus {
+    outline: none;
+    border-color: var(--brand-gold);
+    box-shadow: 0 0 0 3px rgba(197, 160, 74, 0.18);
+  }
+}
+
+/* Reusable AVYAHA VENTURES design system classes */
+.btn-gold {
+  background-color: var(--brand-gold);
+  color: #FFFFFF;
+  font-weight: 600;
+  transition: background-color 150ms ease, box-shadow 150ms ease, transform 100ms ease;
+}
+.btn-gold:hover:not(:disabled) {
+  background-color: var(--brand-gold-antique);
+  box-shadow: 0 4px 14px rgba(181, 150, 82, 0.28);
+}
+.btn-gold:disabled {
+  background-color: #D8D1C2;
+  color: #7A7467;
+  cursor: not-allowed;
+}
+
+.btn-navy {
+  background-color: var(--brand-navy);
+  color: #FFFFFF;
+  font-weight: 600;
+  transition: background-color 150ms ease, box-shadow 150ms ease;
+}
+.btn-navy:hover:not(:disabled) {
+  background-color: #20334F;
+}
+.btn-navy:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.btn-outline {
+  background-color: #FFFFFF;
+  border: 1px solid #DCD3BE;
+  color: var(--brand-charcoal);
+  font-weight: 500;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+.btn-outline:hover:not(:disabled) {
+  background-color: var(--brand-ivory);
+  border-color: var(--brand-gold);
+}
+
+.card-brand {
+  background-color: var(--brand-white);
+  border: 1px solid var(--brand-border);
+  border-radius: 1rem;
+  box-shadow: 0 1px 3px rgba(23, 36, 56, 0.04);
+}
+
+.card-beige {
+  background-color: var(--brand-beige);
+  border: 1px solid #DFD5C0;
+  border-radius: 1rem;
+}
+
+/* Custom clean scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: #FAF8F2;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #D6CCB5;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #B59652;
+}
