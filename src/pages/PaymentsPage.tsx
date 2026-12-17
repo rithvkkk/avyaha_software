@@ -1,22 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { Download, Plus, Search, X } from 'lucide-react';
+import { Plus, Search, X } from 'lucide-react';
 import { AuthUser, PAYMENT_METHOD_LABELS, PaymentMethod } from '@shared/types';
-import { apiFetch, downloadFileFromApi } from '../lib/api';
+import { useDebounced } from '../lib/hooks';
+import { apiFetch } from '../lib/api';
 import { formatDateDisplay, formatINR, todayLocalYmd } from '../lib/format';
+import { PaymentActions, PaymentRecord } from '../components/PaymentHistory';
+import { EmptyText } from '../components/EmptyText';
+import { ModalOverlay } from '../components/ModalOverlay';
+import { ResponsiveTable } from '../components/ResponsiveTable';
 
-interface PaymentRow {
-  id: string;
-  receipt_number: string;
+interface PaymentRow extends PaymentRecord {
   booking_category: 'VENUE' | 'HOMESTAY';
   booking_code: string;
   customer_name: string;
-  entry_type: 'PAYMENT' | 'REFUND';
-  payment_date: string;
-  amount: number;
-  payment_method: PaymentMethod;
-  transaction_ref: string | null;
-  notes: string | null;
-  created_by_name: string | null;
 }
 
 interface BookingOption {
@@ -39,6 +35,7 @@ export const PaymentsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [method, setMethod] = useState('');
   const [entryType, setEntryType] = useState('');
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebounced(search);
 
   const [showModal, setShowModal] = useState(false);
   const [selectedKey, setSelectedKey] = useState('');
@@ -54,7 +51,7 @@ export const PaymentsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [busy, setBusy] = useState(false);
 
   async function load() {
-    const q = new URLSearchParams({ category, method, entryType, search });
+    const q = new URLSearchParams({ category, method, entryType, search: debouncedSearch });
     const res = await apiFetch<{
       payments: PaymentRow[];
       summary: { totalCollected: number; totalRefunded: number; netCollected: number };
@@ -67,7 +64,7 @@ export const PaymentsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   useEffect(() => {
     load();
-  }, [category, method, entryType, search]);
+  }, [category, method, entryType, debouncedSearch]);
 
   const totalOutstanding = bookingsSummary.reduce((s, b) => s + b.balanceDue, 0);
   const selectedBooking = bookingsSummary.find((b) => `${b.bookingCategory}:${b.bookingId}` === selectedKey);
@@ -176,7 +173,7 @@ export const PaymentsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       </div>
 
       <div className="card-brand overflow-hidden">
-        <div className="overflow-x-auto">
+        <ResponsiveTable>
           <table className="w-full text-left text-xs">
             <thead className="border-b border-[#E5DEC9] bg-[#EDE6D8]/70 text-[#172438]">
               <tr>
@@ -187,14 +184,14 @@ export const PaymentsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 <th className="px-4 py-3 font-semibold">Type &amp; Method</th>
                 <th className="px-4 py-3 font-semibold">Reference</th>
                 <th className="px-4 py-3 font-semibold text-right">Amount</th>
-                <th className="px-4 py-3 font-semibold text-right">PDF Receipt</th>
+                <th className="px-4 py-3 font-semibold text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#EFE9D8]">
               {payments.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="px-4 py-10 text-center text-[#7A7467]">
-                    No payment transactions recorded yet.
+                    <EmptyText>No payment transactions recorded yet.</EmptyText>
                   </td>
                 </tr>
               ) : (
@@ -220,29 +217,24 @@ export const PaymentsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       {p.entry_type === 'REFUND' ? '-' : ''}{formatINR(p.amount)}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <button
-                        onClick={() => downloadFileFromApi(`/api/payments/${p.id}/receipt.pdf`, `${p.receipt_number}.pdf`)}
-                        className="btn-outline inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs"
-                      >
-                        <Download className="h-3.5 w-3.5 text-[#B59652]" /> Receipt
-                      </button>
+                      <PaymentActions payment={p} user={user} onChanged={load} />
                     </td>
                   </tr>
                 ))
               )}
             </tbody>
           </table>
-        </div>
+        </ResponsiveTable>
       </div>
 
       {showModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#172438]/60 p-4">
+        <ModalOverlay onClose={() => setShowModal(false)}>
           <div className="w-full max-w-lg rounded-2xl border border-[#E5DEC9] bg-white p-6 shadow-xl">
             <div className="mb-4 flex items-center justify-between">
               <h3 className="font-display text-base font-bold text-[#252525]">Record Payment Instalment / Refund</h3>
-              <button onClick={() => setShowModal(false)} className="rounded-lg p-1 text-[#7A7467]"><X className="h-5 w-5" /></button>
+              <button onClick={() => setShowModal(false)} className="rounded-lg p-1 text-[#7A7467]" aria-label="Close"><X className="h-5 w-5" /></button>
             </div>
-            <form onSubmit={handleSubmit} className="space-y-3 p-5 text-xs">
+            <form onSubmit={handleSubmit} className="space-y-3 text-xs">
               {formErr && (
                 <div className="rounded-lg border border-[#E6B8B8] bg-[#FBECEC] px-3 py-2 font-medium text-[#9E3A3A]">
                   {formErr}
@@ -259,7 +251,7 @@ export const PaymentsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     if (found) {
                       setForm((f) => ({
                         ...f,
-                        amount: String(f.entryType === 'REFUND' ? found.netPaid : found.balanceDue || ''),
+                        amount: String(f.entryType === 'REFUND' ? found.refundableAmount : found.balanceDue || ''),
                       }));
                     }
                   }}
@@ -333,7 +325,7 @@ export const PaymentsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               </div>
             </form>
           </div>
-        </div>
+        </ModalOverlay>
       )}
     </div>
   );

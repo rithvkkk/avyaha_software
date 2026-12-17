@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Search } from 'lucide-react';
 import { AuthUser } from '@shared/types';
+import { useDebounced } from '../lib/hooks';
 import { apiFetch } from '../lib/api';
 import {
   bookingStatusBadgeClass,
@@ -9,7 +10,9 @@ import {
   formatINR,
   paymentStatusBadgeClass,
 } from '../lib/format';
+import { EmptyText } from '../components/EmptyText';
 import { HomestayBookingDetailModal, VenueBookingDetailModal } from '../components/BookingModals';
+import { ResponsiveTable } from '../components/ResponsiveTable';
 
 interface CombinedBooking {
   id: string;
@@ -35,18 +38,19 @@ export const AllBookingsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [status, setStatus] = useState('');
   const [paymentStatus, setPaymentStatus] = useState('');
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebounced(search);
   const [selectedVenueId, setSelectedVenueId] = useState<string | null>(null);
   const [selectedHomestayId, setSelectedHomestayId] = useState<string | null>(null);
 
   async function load() {
-    const q = new URLSearchParams({ category, status, paymentStatus, search });
+    const q = new URLSearchParams({ category, status, paymentStatus, search: debouncedSearch });
     const res = await apiFetch<{ bookings: CombinedBooking[] }>(`/api/bookings?${q.toString()}`);
     setBookings(res.bookings);
   }
 
   useEffect(() => {
     load();
-  }, [category, status, paymentStatus, search]);
+  }, [category, status, paymentStatus, debouncedSearch]);
 
   return (
     <div className="space-y-4">
@@ -80,12 +84,13 @@ export const AllBookingsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           <option value="UNPAID">Unpaid</option>
           <option value="PARTIALLY_PAID">Partially Paid</option>
           <option value="FULLY_PAID">Fully Paid</option>
+          <option value="REFUND_DUE">Refund Due</option>
           <option value="REFUNDED">Refunded</option>
         </select>
       </div>
 
       <div className="card-brand overflow-hidden">
-        <div className="overflow-x-auto">
+        <ResponsiveTable>
           <table className="w-full text-left text-xs">
             <thead className="border-b border-[#E5DEC9] bg-[#EDE6D8]/70 text-[#172438]">
               <tr>
@@ -105,7 +110,7 @@ export const AllBookingsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               {bookings.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="px-4 py-10 text-center text-[#7A7467]">
-                    No bookings match the current filters.
+                    <EmptyText>No bookings match the current filters.</EmptyText>
                   </td>
                 </tr>
               ) : (
@@ -133,7 +138,7 @@ export const AllBookingsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       <div className="text-[11px] text-[#7A7467]">{b.slotOrNights}</div>
                     </td>
                     <td className="px-4 py-3">
-                      <div className="flex flex-col items-start gap-1">
+                      <div className="flex flex-col items-end gap-1 md:items-start">
                         <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${bookingStatusBadgeClass(b.bookingStatus)}`}>
                           {formatEnumLabel(b.bookingStatus)}
                         </span>
@@ -160,7 +165,7 @@ export const AllBookingsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               )}
             </tbody>
           </table>
-        </div>
+        </ResponsiveTable>
       </div>
 
       {selectedVenueId && (

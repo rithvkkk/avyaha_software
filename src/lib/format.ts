@@ -21,6 +21,16 @@ export function formatDateDisplay(ymd: string | null | undefined): string {
   });
 }
 
+export function formatDateTime(iso: string): string {
+  return new Date(iso).toLocaleString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 export function todayLocalYmd(): string {
   const now = new Date();
   const y = now.getFullYear();
@@ -66,6 +76,8 @@ export function paymentStatusBadgeClass(status: string): string {
       return 'bg-[#F7F1E1] text-[#8B6B1E] border-[#DFC78B]';
     case 'UNPAID':
       return 'bg-[#FBECEC] text-[#9E3A3A] border-[#E8C1C1]';
+    case 'REFUND_DUE':
+      return 'bg-[#F5E9CC] text-[#7D5E18] border-[#DFC27E]';
     case 'REFUNDED':
       return 'bg-[#EEF2F7] text-[#172438] border-[#C6D0DF]';
     default:

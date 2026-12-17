@@ -5,13 +5,16 @@
   "type": "module",
   "description": "Novus Venue & Homestay Management CRM",
   "scripts": {
-    "dev": "concurrently \"npm:dev:server\" \"npm:dev:client\"",
-    "dev:server": "tsx watch server/index.ts",
+    "dev": "concurrently -n db,server,client \"npm:dev:db\" \"npm:dev:server\" \"npm:dev:client\"",
+    "dev:db": "tsx --env-file-if-exists=.env scripts/dev-db.ts",
+    "dev:server": "tsx watch --env-file-if-exists=.env scripts/dev-server.ts",
     "dev:client": "vite",
     "build": "vite build && tsc -p tsconfig.server.json",
-    "start": "NODE_ENV=production node dist-server/server/index.js",
+    "start": "node --env-file-if-exists=.env dist-server/server/index.js",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json",
-    "test": "tsx --test server/tests/*.test.ts"
+    "test": "tsx --test server/tests/*.test.ts",
+    "backup": "tsx --env-file-if-exists=.env scripts/backup.ts",
+    "restore": "tsx --env-file-if-exists=.env scripts/backup.ts restore"
   },
   "dependencies": {
     "clsx": "^2.1.1",
@@ -37,8 +40,7 @@
     "@types/react-dom": "^19.0.3",
     "@vitejs/plugin-react": "^4.3.4",
     "concurrently": "^9.1.2",
-    "mongodb-memory-server": "^12.0.0",
-    "playwright": "^1.66.0",
+    "mongodb-memory-server-core": "^12.0.0",
     "tailwindcss": "^4.0.9",
     "tsx": "^4.19.3",
     "typescript": "^5.7.3",
@@ -49,6 +51,6 @@
     "unzipper": "^0.12.5"
   },
   "engines": {
-    "node": ">=22"
+    "node": "24.x"
   }
 }

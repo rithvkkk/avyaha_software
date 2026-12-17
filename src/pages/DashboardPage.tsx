@@ -15,6 +15,7 @@ import { AuthUser } from '@shared/types';
 import { apiFetch } from '../lib/api';
 import { bookingStatusBadgeClass, formatDateDisplay, formatEnumLabel, formatINR } from '../lib/format';
 import { MonthlyFinancialChart, MonthlySeriesPoint, OccupancyTrendChart, VenueVsHomestayChart } from '../components/Charts';
+import { CallButton, WhatsAppReminder } from '../components/Contact';
 import { HomestayBookingDetailModal, VenueBookingDetailModal } from '../components/BookingModals';
 
 interface DashboardResponse {
@@ -34,19 +35,33 @@ interface DashboardResponse {
     totalBookings: number;
     venueBookingsCount: number;
     homestayBookingsCount: number;
-    venueRevenue: number;
-    homestayRevenue: number;
-    totalRevenue: number;
-    paymentsCollected: number;
-    outstandingPayments: number;
-    totalExpenses: number;
-    netProfit: number;
+    // Sent only to users with "View Payments Ledger".
+    venueRevenue?: number;
+    homestayRevenue?: number;
+    totalRevenue?: number;
+    paymentsCollected?: number;
+    outstandingPayments?: number;
+    // Sent only to users with "View Profitability Ledger".
+    totalExpenses?: number;
+    netProfit?: number;
   };
   lists: {
     todaysVenueBookings: Array<Record<string, unknown>>;
     upcomingEvents: Array<Record<string, unknown>>;
     todaysCheckIns: Array<Record<string, unknown>>;
     todaysCheckOuts: Array<Record<string, unknown>>;
+    paymentReminders: Array<{
+      bookingId: string;
+      bookingCode: string;
+      category: 'VENUE' | 'HOMESTAY';
+      customerName: string;
+      assetName: string;
+      date: string;
+      dueDate: string;
+      balanceDue: number;
+      phone: string | null;
+      overdue: boolean;
+    }>;
     venueSlotsTodayDetails: Array<{
       venueId: string;
       venueName: string;
@@ -64,7 +79,7 @@ interface DashboardResponse {
       homestayRevenue: number;
       venueBookingsCount: number;
       homestayBookingsCount: number;
-    };
+    } | null;
     occupancyTrend: Array<{ date: string; label: string; homestayOccupancyPct: number; venueOccupancyPct: number }>;
     expenseBreakdown: Array<{ category: string; label: string; total: number }>;
   };
@@ -101,6 +116,7 @@ export const DashboardPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   }, [preset, customStart, customEnd]);
 
   const k = data?.kpis;
+  const { viewPayments, viewProfitability } = user.permissions;
 
   return (
     <div className="space-y-6">
@@ -204,8 +220,43 @@ export const DashboardPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         />
       </div>
 
+      {/* Payment follow-ups */}
+      {data && data.lists.paymentReminders.length > 0 && (
+        <div className="card-brand p-4 sm:p-5">
+          <h3 className="font-display text-base font-bold text-[#252525]">Payments to Follow Up</h3>
+          <p className="mb-3 text-xs text-[#6B655B]">Overdue or due in the next 7 days</p>
+          <div className="space-y-2">
+            {data.lists.paymentReminders.map((r) => (
+              <div
+                key={r.bookingId}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E5DEC9] bg-[#FAF8F2] p-3"
+              >
+                <button
+                  onClick={() => (r.category === 'VENUE' ? setSelectedVenueId : setSelectedHomestayId)(r.bookingId)}
+                  className="w-full text-left sm:w-auto sm:flex-1"
+                >
+                  <div className="text-xs font-semibold text-[#252525]">
+                    {r.customerName} • {formatINR(r.balanceDue)}
+                  </div>
+                  <div className="text-[11px] text-[#6B655B]">
+                    {r.bookingCode} • {r.assetName} •{' '}
+                    <span className={r.overdue ? 'font-semibold text-[#9E3A3A]' : ''}>
+                      {r.overdue ? 'Overdue since' : 'Due'} {formatDateDisplay(r.dueDate)}
+                    </span>
+                  </div>
+                </button>
+                <div className="flex gap-2">
+                  <CallButton phone={r.phone} />
+                  <WhatsAppReminder {...r} />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Financial & Volume KPIs */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-6">
+      <div className="grid grid-cols-2 gap-3 xl:grid-cols-6">
         <FinancialCard
           title="Total Bookings"
           value={k ? String(k.totalBookings) : '—'}
@@ -213,88 +264,99 @@ export const DashboardPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           icon={CalendarCheck}
           tone="beige"
         />
-        <FinancialCard
-          title="Total Revenue"
-          value={k ? formatINR(k.totalRevenue) : '—'}
-          subtitle={k ? `Venue ${formatINR(k.venueRevenue)}` : ''}
-          icon={IndianRupee}
-          tone="gold"
-        />
-        <FinancialCard
-          title="Payments Collected"
-          value={k ? formatINR(k.paymentsCollected) : '—'}
-          subtitle="Net of refunds in period"
-          icon={CreditCard}
-          tone="green"
-        />
-        <FinancialCard
-          title="Outstanding Payments"
-          value={k ? formatINR(k.outstandingPayments) : '—'}
-          subtitle="Total open receivables"
-          icon={CreditCard}
-          tone="white"
-        />
-        <FinancialCard
-          title="Total Expenses"
-          value={k ? formatINR(k.totalExpenses) : '—'}
-          subtitle="Operational & booking"
-          icon={Receipt}
-          tone="crimson"
-        />
-        <FinancialCard
-          title="Net Profit"
-          value={k ? formatINR(k.netProfit) : '—'}
-          subtitle="Total Revenue − Expenses"
-          icon={TrendingUp}
-          tone="navy"
-        />
+        {viewPayments && (
+          <>
+            <FinancialCard
+              title="Total Revenue"
+              value={k ? formatINR(k.totalRevenue) : '—'}
+              subtitle={k ? `Venue ${formatINR(k.venueRevenue)}` : ''}
+              icon={IndianRupee}
+              tone="gold"
+            />
+            <FinancialCard
+              title="Payments Collected"
+              value={k ? formatINR(k.paymentsCollected) : '—'}
+              subtitle="Net of refunds in period"
+              icon={CreditCard}
+              tone="green"
+            />
+            <FinancialCard
+              title="Outstanding Payments"
+              value={k ? formatINR(k.outstandingPayments) : '—'}
+              subtitle="Total open receivables"
+              icon={CreditCard}
+              tone="white"
+            />
+          </>
+        )}
+        {viewProfitability && (
+          <>
+            <FinancialCard
+              title="Total Expenses"
+              value={k ? formatINR(k.totalExpenses) : '—'}
+              subtitle="Operational & booking"
+              icon={Receipt}
+              tone="crimson"
+            />
+            <FinancialCard
+              title="Net Profit"
+              value={k ? formatINR(k.netProfit) : '—'}
+              subtitle="Total Revenue − Expenses"
+              icon={TrendingUp}
+              tone="navy"
+            />
+          </>
+        )}
       </div>
 
       {/* Charts Grid */}
+      {viewPayments && (
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
-        <div className="card-brand p-5 xl:col-span-2">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="font-display text-base font-bold text-[#252525]">
-                Financial &amp; Booking Trends (6 Months)
-              </h3>
-              <p className="text-xs text-[#6B655B]">Live figures calculated directly from database records</p>
+        {viewProfitability && (
+          <div className="card-brand p-5 xl:col-span-2">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-display text-base font-bold text-[#252525]">
+                  Financial &amp; Booking Trends (6 Months)
+                </h3>
+                <p className="text-xs text-[#6B655B]">Live figures calculated directly from database records</p>
+              </div>
+              <div className="flex rounded-xl border border-[#DCD3BE] bg-[#FAF8F2] p-0.5 text-xs">
+                <button
+                  onClick={() => setChartTab('revenue_profit')}
+                  className={`rounded-lg px-2.5 py-1 font-medium ${chartTab === 'revenue_profit' ? 'bg-[#172438] text-white shadow-xs' : 'text-[#5C5852]'}`}
+                >
+                  Revenue &amp; Net Profit
+                </button>
+                <button
+                  onClick={() => setChartTab('expenses')}
+                  className={`rounded-lg px-2.5 py-1 font-medium ${chartTab === 'expenses' ? 'bg-[#172438] text-white shadow-xs' : 'text-[#5C5852]'}`}
+                >
+                  Revenue vs Expenses
+                </button>
+                <button
+                  onClick={() => setChartTab('bookings')}
+                  className={`rounded-lg px-2.5 py-1 font-medium ${chartTab === 'bookings' ? 'bg-[#172438] text-white shadow-xs' : 'text-[#5C5852]'}`}
+                >
+                  Booking Trends
+                </button>
+              </div>
             </div>
-            <div className="flex rounded-xl border border-[#DCD3BE] bg-[#FAF8F2] p-0.5 text-xs">
-              <button
-                onClick={() => setChartTab('revenue_profit')}
-                className={`rounded-lg px-2.5 py-1 font-medium ${chartTab === 'revenue_profit' ? 'bg-[#172438] text-white shadow-xs' : 'text-[#5C5852]'}`}
-              >
-                Revenue &amp; Net Profit
-              </button>
-              <button
-                onClick={() => setChartTab('expenses')}
-                className={`rounded-lg px-2.5 py-1 font-medium ${chartTab === 'expenses' ? 'bg-[#172438] text-white shadow-xs' : 'text-[#5C5852]'}`}
-              >
-                Revenue vs Expenses
-              </button>
-              <button
-                onClick={() => setChartTab('bookings')}
-                className={`rounded-lg px-2.5 py-1 font-medium ${chartTab === 'bookings' ? 'bg-[#172438] text-white shadow-xs' : 'text-[#5C5852]'}`}
-              >
-                Booking Trends
-              </button>
-            </div>
+            <MonthlyFinancialChart data={data?.charts.monthlySeries || []} mode={chartTab} />
           </div>
-          <MonthlyFinancialChart data={data?.charts.monthlySeries || []} mode={chartTab} />
-        </div>
-
+        )}
         <div className="card-brand p-5">
           <h3 className="font-display text-base font-bold text-[#252525]">Venue vs Homestay Revenue</h3>
           <p className="mb-4 text-xs text-[#6B655B]">Segment share for {data?.range.label || 'period'}</p>
           <VenueVsHomestayChart
-            venueRevenue={data?.charts.venueVsHomestay.venueRevenue || 0}
-            homestayRevenue={data?.charts.venueVsHomestay.homestayRevenue || 0}
-            venueBookingsCount={data?.charts.venueVsHomestay.venueBookingsCount || 0}
-            homestayBookingsCount={data?.charts.venueVsHomestay.homestayBookingsCount || 0}
+            venueRevenue={data?.charts.venueVsHomestay?.venueRevenue || 0}
+            homestayRevenue={data?.charts.venueVsHomestay?.homestayRevenue || 0}
+            venueBookingsCount={data?.charts.venueVsHomestay?.venueBookingsCount || 0}
+            homestayBookingsCount={data?.charts.venueVsHomestay?.homestayBookingsCount || 0}
           />
         </div>
       </div>
+      )}
 
       {/* Occupancy Trend + Expense Categories */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
@@ -304,33 +366,35 @@ export const DashboardPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           <OccupancyTrendChart data={data?.charts.occupancyTrend || []} />
         </div>
 
-        <div className="card-brand p-5">
-          <h3 className="font-display text-base font-bold text-[#252525]">Expense Breakdown by Category</h3>
-          <p className="mb-4 text-xs text-[#6B655B]">Expenses recorded in {data?.range.label || 'selected period'}</p>
-          {!data?.charts.expenseBreakdown.length ? (
-            <div className="flex h-40 items-center justify-center text-xs text-[#7A7467]">
-              No expenses recorded in this date range.
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {data.charts.expenseBreakdown.map((item) => {
-                const maxExp = Math.max(1, ...data.charts.expenseBreakdown.map((x) => x.total));
-                const pct = Math.round((item.total / maxExp) * 100);
-                return (
-                  <div key={item.category}>
-                    <div className="mb-1 flex justify-between text-xs">
-                      <span className="font-medium text-[#252525]">{item.label}</span>
-                      <span className="font-semibold text-[#172438] tabular-nums">{formatINR(item.total)}</span>
+        {viewProfitability && (
+          <div className="card-brand p-5">
+            <h3 className="font-display text-base font-bold text-[#252525]">Expense Breakdown by Category</h3>
+            <p className="mb-4 text-xs text-[#6B655B]">Expenses recorded in {data?.range.label || 'selected period'}</p>
+            {!data?.charts.expenseBreakdown.length ? (
+              <div className="flex h-40 items-center justify-center text-xs text-[#7A7467]">
+                No expenses recorded in this date range.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {data.charts.expenseBreakdown.map((item) => {
+                  const maxExp = Math.max(1, ...data.charts.expenseBreakdown.map((x) => x.total));
+                  const pct = Math.round((item.total / maxExp) * 100);
+                  return (
+                    <div key={item.category}>
+                      <div className="mb-1 flex justify-between text-xs">
+                        <span className="font-medium text-[#252525]">{item.label}</span>
+                        <span className="font-semibold text-[#172438] tabular-nums">{formatINR(item.total)}</span>
+                      </div>
+                      <div className="h-2 w-full overflow-hidden rounded-full bg-[#EDE6D8]">
+                        <div className="h-full rounded-full bg-[#9E3A3A]" style={{ width: `${pct}%` }} />
+                      </div>
                     </div>
-                    <div className="h-2 w-full overflow-hidden rounded-full bg-[#EDE6D8]">
-                      <div className="h-full rounded-full bg-[#9E3A3A]" style={{ width: `${pct}%` }} />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Today's Operations Lists */}

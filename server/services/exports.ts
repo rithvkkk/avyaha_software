@@ -149,6 +149,8 @@ function drawAvyahaFooterAllPages(
 
   for (let i = 0; i < pages.count; i++) {
     doc.switchToPage(i);
+    // The footer sits inside the bottom margin; without this PDFKit moves it to a new page.
+    doc.page.margins.bottom = 0;
     doc.moveTo(margin, footerLineY).lineTo(margin + contentWidth, footerLineY).lineWidth(0.75).stroke(BRAND.border);
     doc
       .fillColor(BRAND.mutedText)

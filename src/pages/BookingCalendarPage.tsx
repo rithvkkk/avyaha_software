@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, Lock, Search, Trash2 } from 'lucide-react';
 import { AuthUser } from '@shared/types';
+import { useDebounced, useIsPhone } from '../lib/hooks';
 import { apiFetch } from '../lib/api';
 import { addDaysLocalYmd, formatDateDisplay, formatEnumLabel, formatINR, todayLocalYmd } from '../lib/format';
+import { EmptyText } from '../components/EmptyText';
 import { HomestayBookingDetailModal, VenueBookingDetailModal } from '../components/BookingModals';
 
 interface CalendarEvent {
@@ -41,8 +43,11 @@ interface BlockedDateRow {
 export const BookingCalendarPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [view, setView] = useState<'month' | 'week' | 'day'>('month');
   const [anchorDate, setAnchorDate] = useState(todayLocalYmd());
+  const [selectedDay, setSelectedDay] = useState(todayLocalYmd());
+  const isPhone = useIsPhone();
   const [filter, setFilter] = useState('ALL');
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebounced(search);
   const [events, setEvents] = useState<CalendarEvent[]>([]);
   const [blockedDates, setBlockedDates] = useState<BlockedDateRow[]>([]);
   const [selectedVenueId, setSelectedVenueId] = useState<string | null>(null);
@@ -70,7 +75,7 @@ export const BookingCalendarPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   async function loadCalendar() {
     const { startDate, endDate } = computeWindow();
-    const q = new URLSearchParams({ startDate, endDate, filter, search });
+    const q = new URLSearchParams({ startDate, endDate, filter, search: debouncedSearch });
     const res = await apiFetch<{ events: CalendarEvent[]; blockedDates: BlockedDateRow[] }>(
       `/api/calendar?${q.toString()}`
     );
@@ -80,7 +85,7 @@ export const BookingCalendarPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   useEffect(() => {
     loadCalendar();
-  }, [view, anchorDate, filter, search]);
+  }, [view, anchorDate, filter, debouncedSearch]);
 
   function stepAnchor(dir: -1 | 1) {
     if (view === 'day') setAnchorDate(addDaysLocalYmd(anchorDate, dir));
@@ -126,11 +131,18 @@ export const BookingCalendarPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   }
 
   async function removeBlockedDate(id: string) {
+    if (!confirm('Unblock these dates?')) return;
     await apiFetch(`/api/calendar/blocked-dates/${id}`, { method: 'DELETE' });
     loadCalendar();
   }
 
   const { startDate, endDate } = computeWindow();
+
+  const eventsOn = (d: string) =>
+    events.filter((ev) => (ev.kind === 'HOMESTAY_STAY' ? ev.startDate <= d && ev.endDate > d : ev.date === d));
+  const blocksOn = (d: string) => blockedDates.filter((b) => b.start_date <= d && b.end_date >= d);
+  // After moving to another month or week, show a day that is actually on screen.
+  const openDay = selectedDay >= startDate && selectedDay <= endDate ? selectedDay : startDate;
 
   const gridDates: string[] = [];
   if (view === 'month') {
@@ -161,13 +173,36 @@ export const BookingCalendarPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     { id: 'CHECK_OUT', label: 'Check-out' },
   ];
 
+  const renderEvents = (list: CalendarEvent[]) => (
+    <div className="space-y-2.5">
+      {list.map((ev) => (
+        <button
+          key={ev.id}
+          onClick={() => openEvent(ev)}
+          className={`flex w-full items-center justify-between gap-3 rounded-xl border p-3.5 text-left transition hover:opacity-90 ${eventBadgeColor(ev)}`}
+        >
+          <div>
+            <div className="text-xs font-bold">{ev.bookingCode} • {ev.title}</div>
+            <div className="mt-0.5 text-[11px] opacity-85">
+              {ev.assetName} • {ev.category === 'VENUE' ? formatEnumLabel(ev.slot || '') : `${ev.startDate} → ${ev.endDate}`} • {ev.phone}
+            </div>
+          </div>
+          <div className="text-right text-xs tabular-nums">
+            <div className="font-bold">{formatINR(ev.agreedAmount)}</div>
+            <div className="text-[11px]">Due: {formatINR(ev.balanceDue)}</div>
+          </div>
+        </button>
+      ))}
+    </div>
+  );
+
   return (
     <div className="space-y-5">
       {/* Controls Bar */}
       <div className="card-brand space-y-3 p-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <button onClick={() => stepAnchor(-1)} className="btn-outline rounded-lg p-1.5">
+            <button onClick={() => stepAnchor(-1)} className="btn-outline rounded-lg p-1.5" aria-label="Previous">
               <ChevronLeft className="h-4 w-4" />
             </button>
             <button
@@ -176,7 +211,7 @@ export const BookingCalendarPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             >
               Today
             </button>
-            <button onClick={() => stepAnchor(1)} className="btn-outline rounded-lg p-1.5">
+            <button onClick={() => stepAnchor(1)} className="btn-outline rounded-lg p-1.5" aria-label="Next">
               <ChevronRight className="h-4 w-4" />
             </button>
             <span className="font-display ml-2 text-base font-bold text-[#252525]">
@@ -187,13 +222,13 @@ export const BookingCalendarPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="relative">
+            <div className="relative w-full sm:w-auto">
               <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-[#9A8F7A]" />
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Customer, mobile, ID, venue, property, event..."
-                className="w-64 rounded-lg border py-1.5 pr-3 pl-8 text-xs"
+                className="w-full rounded-lg border sm:w-64 py-1.5 pr-3 pl-8 text-xs"
               />
             </div>
 
@@ -206,7 +241,7 @@ export const BookingCalendarPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     view === v ? 'bg-[#172438] text-white shadow-xs' : 'text-[#5C5852]'
                   }`}
                 >
-                  {v}ly
+                  {v === 'day' ? 'daily' : `${v}ly`}
                 </button>
               ))}
             </div>
@@ -215,7 +250,7 @@ export const BookingCalendarPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
         {/* All 9 required Calendar Filters + Legend */}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap gap-1.5">
+          <div className="tab-row flex flex-wrap gap-1.5">
             {filters.map((f) => (
               <button
                 key={f.id}
@@ -231,7 +266,7 @@ export const BookingCalendarPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             ))}
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-semibold">
+          <div className="hidden flex-wrap items-center gap-1.5 text-[10px] font-semibold md:flex">
             <span className="rounded border border-[#DFC78B] bg-[#F7F1E1] px-2 py-0.5 text-[#8B6B1E]">Confirmed / Full Day</span>
             <span className="rounded border border-[#BFCAD9] bg-[#EEF2F7] px-2 py-0.5 text-[#172438]">Evening</span>
             <span className="rounded border border-[#14472F] bg-[#1B5E3F] px-2 py-0.5 text-white">Checked-in</span>
@@ -248,30 +283,63 @@ export const BookingCalendarPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             Schedule for {formatDateDisplay(anchorDate)} ({events.length} entries)
           </h3>
           {events.length === 0 ? (
-            <p className="py-10 text-center text-xs text-[#7A7467]">No matching bookings on this date.</p>
+            <p className="py-10 text-center text-xs text-[#7A7467]"><EmptyText>No matching bookings on this date.</EmptyText></p>
           ) : (
-            <div className="space-y-2.5">
-              {events.map((ev) => (
-                <button
-                  key={ev.id}
-                  onClick={() => openEvent(ev)}
-                  className={`flex w-full items-center justify-between rounded-xl border p-3.5 text-left transition hover:opacity-90 ${eventBadgeColor(ev)}`}
-                >
-                  <div>
-                    <div className="text-xs font-bold">{ev.bookingCode} • {ev.title}</div>
-                    <div className="mt-0.5 text-[11px] opacity-85">
-                      {ev.assetName} • {ev.category === 'VENUE' ? formatEnumLabel(ev.slot || '') : `${ev.startDate} → ${ev.endDate}`} • {ev.phone}
-                    </div>
-                  </div>
-                  <div className="text-right text-xs tabular-nums">
-                    <div className="font-bold">{formatINR(ev.agreedAmount)}</div>
-                    <div className="text-[11px]">Due: {formatINR(ev.balanceDue)}</div>
-                  </div>
-                </button>
-              ))}
-            </div>
+            renderEvents(events)
           )}
         </div>
+      ) : isPhone ? (
+        <>
+          <div className="card-brand p-2">
+            <div className="grid grid-cols-7 text-center text-[11px] font-semibold text-[#7A7467]">
+              {['M', 'T', 'W', 'T', 'F', 'S', 'S'].map((d, i) => (
+                <div key={i} className="py-1.5">{d}</div>
+              ))}
+            </div>
+            <div className="grid grid-cols-7 gap-1">
+              {gridDates.map((d) => {
+                const inWindow = d >= startDate && d <= endDate;
+                const count = eventsOn(d).length;
+                const blocked = blocksOn(d).length > 0;
+                return (
+                  <button
+                    key={d}
+                    disabled={!inWindow}
+                    onClick={() => setSelectedDay(d)}
+                    aria-pressed={d === openDay}
+                    aria-label={`${formatDateDisplay(d)}, ${count} booking${count === 1 ? '' : 's'}${blocked ? ', blocked' : ''}`}
+                    className={`flex h-12 flex-col items-center justify-center rounded-lg text-sm font-semibold disabled:opacity-25 ${
+                      d === openDay
+                        ? 'bg-[#172438] text-white'
+                        : d === todayLocalYmd()
+                        ? 'bg-[#F7F1E1] text-[#8B6B1E]'
+                        : blocked
+                        ? 'bg-[#E9E8E4] text-[#4A4A47]'
+                        : 'text-[#252525]'
+                    }`}
+                  >
+                    {Number(d.slice(8))}
+                    <span className="flex h-1.5 gap-0.5">
+                      {Array.from({ length: Math.min(count, 3) }, (_, i) => (
+                        <span key={i} className="h-1.5 w-1.5 rounded-full bg-[#C5A04A]" />
+                      ))}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <div>
+            <h3 className="font-display mb-2 text-base font-bold text-[#252525]">
+              {formatDateDisplay(openDay)} ({eventsOn(openDay).length})
+            </h3>
+            {eventsOn(openDay).length === 0 ? (
+              <p className="card-brand py-6 text-center text-xs text-[#7A7467]"><EmptyText>No bookings on this day.</EmptyText></p>
+            ) : (
+              renderEvents(eventsOn(openDay))
+            )}
+          </div>
+        </>
       ) : (
         <div className="card-brand overflow-hidden">
           <div className="grid grid-cols-7 border-b border-[#E5DEC9] bg-[#EDE6D8]/70 text-center text-[11px] font-semibold text-[#172438]">
@@ -282,12 +350,8 @@ export const BookingCalendarPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           <div className="grid grid-cols-7 divide-x divide-y divide-[#E5DEC9]">
             {gridDates.map((d) => {
               const inMonth = view === 'week' || d.slice(0, 7) === anchorDate.slice(0, 7);
-              const dayEvents = events.filter((ev) =>
-                ev.kind === 'HOMESTAY_STAY'
-                  ? ev.startDate <= d && ev.endDate > d
-                  : ev.date === d
-              );
-              const dayBlocks = blockedDates.filter((b) => b.start_date <= d && b.end_date >= d);
+              const dayEvents = eventsOn(d);
+              const dayBlocks = blocksOn(d);
               const isToday = d === todayLocalYmd();
 
               return (
@@ -348,7 +412,7 @@ export const BookingCalendarPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   {b.slot ? ` (${formatEnumLabel(b.slot)})` : ''} — {b.reason}
                 </span>
                 {(user.permissions.manageVenueBookings || user.permissions.manageHomestayBookings) && (
-                  <button onClick={() => removeBlockedDate(b.id)} className="text-[#9E3A3A] hover:opacity-75">
+                  <button onClick={() => removeBlockedDate(b.id)} className="text-[#9E3A3A] hover:opacity-75" aria-label="Delete">
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
                 )}

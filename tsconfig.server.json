@@ -20,7 +20,8 @@
   "include": [
     "server/**/*.ts",
     "shared/**/*.ts",
-    "api/**/*.ts"
+    "api/**/*.ts",
+    "scripts/**/*.ts"
   ],
   "exclude": [
     "server/tests/**/*.ts"

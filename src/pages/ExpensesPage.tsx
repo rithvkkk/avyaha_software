@@ -9,8 +9,13 @@ import {
   PAYMENT_METHOD_LABELS,
   PaymentMethod,
 } from '@shared/types';
+import { useDebounced } from '../lib/hooks';
 import { apiFetch } from '../lib/api';
 import { formatDateDisplay, formatINR, todayLocalYmd } from '../lib/format';
+import { EmptyText } from '../components/EmptyText';
+import { ModalOverlay } from '../components/ModalOverlay';
+import { ResponsiveTable } from '../components/ResponsiveTable';
+import { showError } from '../components/Toaster';
 
 interface ExpenseRow {
   id: string;
@@ -40,6 +45,7 @@ export const ExpensesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [categoryFilter, setCategoryFilter] = useState('');
   const [scopeFilter, setScopeFilter] = useState('');
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebounced(search);
 
   const [venues, setVenues] = useState<Array<{ id: string; name: string }>>([]);
   const [properties, setProperties] = useState<Array<{ id: string; name: string }>>([]);
@@ -65,7 +71,7 @@ export const ExpensesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   });
 
   async function load() {
-    const q = new URLSearchParams({ category: categoryFilter, scope: scopeFilter, search });
+    const q = new URLSearchParams({ category: categoryFilter, scope: scopeFilter, search: debouncedSearch });
     const res = await apiFetch<{ expenses: ExpenseRow[]; totalAmount: number }>(`/api/expenses?${q.toString()}`);
     setExpenses(res.expenses);
     setTotalAmount(res.totalAmount);
@@ -86,7 +92,7 @@ export const ExpensesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   useEffect(() => {
     load();
-  }, [categoryFilter, scopeFilter, search]);
+  }, [categoryFilter, scopeFilter, debouncedSearch]);
 
   useEffect(() => {
     loadLinks();
@@ -140,7 +146,7 @@ export const ExpensesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       });
       await load();
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : 'Failed to save expense');
+      showError(err, 'Failed to save expense');
     }
   }
 
@@ -211,7 +217,7 @@ export const ExpensesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       </div>
 
       <div className="card-brand overflow-hidden">
-        <div className="overflow-x-auto">
+        <ResponsiveTable>
           <table className="w-full text-left text-xs">
             <thead className="border-b border-[#C5A04A]/40 bg-[#172438] text-[#FAF8F2]">
               <tr>
@@ -229,7 +235,7 @@ export const ExpensesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               {expenses.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="px-4 py-10 text-center text-[#78746D]">
-                    No expenses recorded matching the selected filters.
+                    <EmptyText>No expenses recorded matching the selected filters.</EmptyText>
                   </td>
                 </tr>
               ) : (
@@ -280,7 +286,7 @@ export const ExpensesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         >
                           Edit
                         </button>
-                        <button onClick={() => handleDelete(e.id)} className="text-[#9E3A3A] hover:text-[#7D2B2B] align-middle">
+                        <button onClick={() => handleDelete(e.id)} className="text-[#9E3A3A] hover:text-[#7D2B2B] align-middle" aria-label="Delete">
                           <Trash2 className="h-4 w-4 inline" />
                         </button>
                       </td>
@@ -290,15 +296,15 @@ export const ExpensesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               )}
             </tbody>
           </table>
-        </div>
+        </ResponsiveTable>
       </div>
 
       {showModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#172438]/70 p-4 backdrop-blur-xs">
+        <ModalOverlay onClose={() => setShowModal(false)}>
           <div className="w-full max-w-lg overflow-hidden rounded-2xl border border-[#C5A04A]/40 bg-white shadow-2xl">
             <div className="flex items-center justify-between border-b border-[#C5A04A]/30 bg-[#172438] px-5 py-4 text-white">
               <h3 className="font-display text-base font-semibold">{editingExpenseId ? 'Edit Expense' : 'Record Expense'}</h3>
-              <button onClick={() => setShowModal(false)} className="rounded-lg p-1 text-[#C5A04A] hover:bg-white/10"><X className="h-5 w-5" /></button>
+              <button onClick={() => setShowModal(false)} className="rounded-lg p-1 text-[#C5A04A] hover:bg-white/10" aria-label="Close"><X className="h-5 w-5" /></button>
             </div>
             <form onSubmit={handleSave} className="grid gap-3 p-5 sm:grid-cols-2 text-xs">
               <div>
@@ -401,7 +407,7 @@ export const ExpensesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               </div>
             </form>
           </div>
-        </div>
+        </ModalOverlay>
       )}
     </div>
   );

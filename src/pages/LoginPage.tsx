@@ -44,7 +44,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
 
       <div className="relative z-10 w-full max-w-4xl overflow-hidden rounded-3xl border border-[#E5DEC9] bg-white shadow-[0_20px_60px_rgba(23,36,56,0.10)] md:grid md:grid-cols-12">
         {/* Left Brand Showcase Panel */}
-        <div className="flex flex-col items-center justify-between border-b border-[#E5DEC9] bg-[#FAF8F2] p-8 text-center md:col-span-5 md:border-r md:border-b-0">
+        <div className="flex flex-col items-center justify-between border-b border-[#E5DEC9] bg-[#FAF8F2] p-5 text-center md:p-8 md:col-span-5 md:border-r md:border-b-0">
           <div className="w-full text-center">
             <span className="inline-block rounded-full border border-[#DFC78B] bg-[#F7F1E1] px-3 py-1 text-[10px] font-semibold tracking-[0.18em] text-[#8B6B1E] uppercase">
               Hospitality Management Suite
@@ -59,7 +59,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
             />
           </div>
 
-          <div className="w-full space-y-1.5 border-t border-[#E5DEC9] pt-4 text-xs text-[#5C5852]">
+          <div className="hidden w-full space-y-1.5 border-t md:block border-[#E5DEC9] pt-4 text-xs text-[#5C5852]">
             <div className="font-semibold tracking-wide text-[#172438]">
               Venue, Banquet &amp; Homestay Operations
             </div>
@@ -70,7 +70,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
         </div>
 
         {/* Right Sign-In Form Panel */}
-        <div className="flex flex-col justify-center p-8 sm:p-10 md:col-span-7">
+        <div className="flex flex-col justify-center p-6 sm:p-10 md:col-span-7">
           <div className="mb-6">
             <div className="text-[11px] font-semibold tracking-[0.16em] text-[#B59652] uppercase">
               AVYAHA VENTURES | Hospitality Management
@@ -98,6 +98,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                 <Mail className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-[#9A8F7A]" />
                 <input
                   type="email"
+                  autoComplete="username"
+                  autoCapitalize="none"
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
@@ -115,6 +117,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                 <Lock className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-[#9A8F7A]" />
                 <input
                   type="password"
+                  autoComplete="current-password"
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
@@ -133,15 +136,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
             </button>
           </form>
 
-          <div className="mt-6 rounded-xl border border-[#DFD5C0] bg-[#EDE6D8]/60 p-3.5 text-xs text-[#4E4940]">
-            <div className="font-semibold text-[#172438]">Initial Super Admin Account</div>
-            <div className="mt-1">
-              Email: <code className="font-semibold text-[#8B6B1E]">superadmin@novus-crm.in</code>
-            </div>
-            <div>
-              Password: <code className="font-semibold text-[#8B6B1E]">Admin@123</code>
-            </div>
-          </div>
         </div>
       </div>
     </div>

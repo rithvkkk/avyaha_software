@@ -1,7 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { History, KeyRound, Plus, Search, Shield, UserPlus, X } from 'lucide-react';
-import { AuthUser, USER_ROLE_LABELS, UserRole } from '@shared/types';
+import { AuthUser, USER_ROLE_LABELS, UserRole, MIN_PASSWORD_LENGTH } from '@shared/types';
+import { useDebounced } from '../lib/hooks';
 import { apiFetch } from '../lib/api';
+import { formatDateTime } from '../lib/format';
+import { ModalOverlay } from '../components/ModalOverlay';
+import { ResponsiveTable } from '../components/ResponsiveTable';
+import { showError } from '../components/Toaster';
 
 interface StaffUser {
   id: string;
@@ -30,6 +35,7 @@ export const StaffManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [users, setUsers] = useState<StaffUser[]>([]);
   const [logs, setLogs] = useState<ActivityLog[]>([]);
   const [logSearch, setLogSearch] = useState('');
+  const debouncedLogSearch = useDebounced(logSearch);
   const [logType, setLogType] = useState('');
 
   const [showAddModal, setShowAddModal] = useState(false);
@@ -43,6 +49,10 @@ export const StaffManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [resetUserId, setResetUserId] = useState<string | null>(null);
   const [resetPassword, setResetPassword] = useState('');
 
+  // Mirrors the server rule: nobody manages an account with more authority than their own.
+  const canAssign = (role: UserRole) =>
+    user.role === 'SUPER_ADMIN' || (role !== 'SUPER_ADMIN' && (role !== 'ADMINISTRATOR' || user.role === 'ADMINISTRATOR'));
+
   async function loadUsers() {
     if (!user.permissions.manageStaff) return;
     const res = await apiFetch<{ users: StaffUser[] }>('/api/staff/users');
@@ -51,7 +61,7 @@ export const StaffManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   async function loadLogs() {
     if (!user.permissions.viewActivityLogs) return;
-    const q = new URLSearchParams({ search: logSearch, entityType: logType });
+    const q = new URLSearchParams({ search: debouncedLogSearch, entityType: logType });
     const res = await apiFetch<{ logs: ActivityLog[] }>(`/api/staff/activity-logs?${q.toString()}`);
     setLogs(res.logs);
   }
@@ -62,7 +72,7 @@ export const StaffManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   useEffect(() => {
     loadLogs();
-  }, [logSearch, logType]);
+  }, [debouncedLogSearch, logType]);
 
   async function createStaff(e: React.FormEvent) {
     e.preventDefault();
@@ -75,7 +85,7 @@ export const StaffManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       setNewForm({ name: '', email: '', phone: '', role: 'BOOKING_MANAGER', password: '' });
       await Promise.all([loadUsers(), loadLogs()]);
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : 'Failed to create staff user');
+      showError(err, 'Failed to create staff user');
     }
   }
 
@@ -87,7 +97,7 @@ export const StaffManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       });
       await Promise.all([loadUsers(), loadLogs()]);
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : 'Failed to update user');
+      showError(err, 'Failed to update user');
     }
   }
 
@@ -103,14 +113,14 @@ export const StaffManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       setResetPassword('');
       await loadLogs();
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : 'Password reset failed');
+      showError(err, 'Password reset failed');
     }
   }
 
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5DEC9] pb-3">
-        <div className="flex gap-2">
+        <div className="tab-row flex gap-2">
           {user.permissions.manageStaff && (
             <button
               onClick={() => setTab('users')}
@@ -149,7 +159,7 @@ export const StaffManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
       {tab === 'users' && (
         <div className="card-brand overflow-hidden">
-          <div className="overflow-x-auto">
+          <ResponsiveTable>
             <table className="w-full text-left text-xs">
               <thead className="border-b border-[#C5A04A]/40 bg-[#172438] text-[#FAF8F2]">
                 <tr>
@@ -171,13 +181,13 @@ export const StaffManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     <td className="px-4 py-3 text-[#6B6860]">{u.phone || '-'}</td>
                     <td className="px-4 py-3">
                       <select
-                        disabled={u.role === 'SUPER_ADMIN' && user.role !== 'SUPER_ADMIN'}
+                        disabled={u.id === user.id || !canAssign(u.role)}
                         value={u.role}
                         onChange={(e) => updateRoleOrStatus(u.id, { role: e.target.value as UserRole })}
                         className="rounded-lg border border-[#D8CFBC] bg-white px-2.5 py-1 text-xs font-medium"
                       >
                         {Object.entries(USER_ROLE_LABELS).map(([k, lbl]) => (
-                          <option key={k} value={k} disabled={k === 'SUPER_ADMIN' && user.role !== 'SUPER_ADMIN'}>
+                          <option key={k} value={k} disabled={!canAssign(k as UserRole)}>
                             {lbl}
                           </option>
                         ))}
@@ -189,7 +199,7 @@ export const StaffManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       </span>
                     </td>
                     <td className="px-4 py-3 text-[11px] text-[#6B6860]">
-                      {u.lastLoginAt ? u.lastLoginAt.slice(0, 16).replace('T', ' ') : 'Never'}
+                      {u.lastLoginAt ? formatDateTime(u.lastLoginAt) : 'Never'}
                     </td>
                     <td className="px-4 py-3 text-right space-x-2">
                       <button
@@ -218,7 +228,7 @@ export const StaffManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 ))}
               </tbody>
             </table>
-          </div>
+          </ResponsiveTable>
         </div>
       )}
 
@@ -248,7 +258,7 @@ export const StaffManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           </div>
 
           <div className="card-brand overflow-hidden">
-            <div className="overflow-x-auto">
+            <ResponsiveTable>
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-[#C5A04A]/40 bg-[#172438] text-[#FAF8F2]">
                   <tr>
@@ -263,7 +273,7 @@ export const StaffManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   {logs.map((l) => (
                     <tr key={l.id} className="hover:bg-[#FAF8F2]">
                       <td className="px-4 py-2.5 text-[11px] text-[#6B6860] whitespace-nowrap">
-                        {l.created_at.slice(0, 19).replace('T', ' ')}
+                        {formatDateTime(l.created_at)}
                       </td>
                       <td className="px-4 py-2.5">
                         <div className="font-semibold text-[#172438]">{l.actor_name}</div>
@@ -280,18 +290,18 @@ export const StaffManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   ))}
                 </tbody>
               </table>
-            </div>
+            </ResponsiveTable>
           </div>
         </div>
       )}
 
       {/* Add User Modal */}
       {showAddModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#172438]/70 p-4 backdrop-blur-xs">
+        <ModalOverlay onClose={() => setShowAddModal(false)}>
           <div className="w-full max-w-md overflow-hidden rounded-2xl border border-[#C5A04A]/40 bg-white shadow-2xl">
             <div className="flex items-center justify-between border-b border-[#C5A04A]/30 bg-[#172438] px-5 py-4 text-white">
               <h3 className="font-display text-base font-semibold">Create Staff Account</h3>
-              <button onClick={() => setShowAddModal(false)} className="rounded-lg p-1 text-[#C5A04A] hover:bg-white/10"><X className="h-5 w-5" /></button>
+              <button onClick={() => setShowAddModal(false)} className="rounded-lg p-1 text-[#C5A04A] hover:bg-white/10" aria-label="Close"><X className="h-5 w-5" /></button>
             </div>
             <form onSubmit={createStaff} className="space-y-3 p-5 text-xs">
               <div>
@@ -304,21 +314,21 @@ export const StaffManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               </div>
               <div>
                 <label className="mb-1 block font-medium text-[#252525]">Phone</label>
-                <input value={newForm.phone} onChange={(e) => setNewForm({ ...newForm, phone: e.target.value })} className="w-full rounded-lg border border-[#D8CFBC] px-3 py-2" />
+                <input type="tel" value={newForm.phone} onChange={(e) => setNewForm({ ...newForm, phone: e.target.value })} className="w-full rounded-lg border border-[#D8CFBC] px-3 py-2" />
               </div>
               <div>
                 <label className="mb-1 block font-medium text-[#252525]">Role *</label>
                 <select value={newForm.role} onChange={(e) => setNewForm({ ...newForm, role: e.target.value as UserRole })} className="w-full rounded-lg border border-[#D8CFBC] bg-white px-3 py-2">
                   {Object.entries(USER_ROLE_LABELS).map(([k, lbl]) => (
-                    <option key={k} value={k} disabled={k === 'SUPER_ADMIN' && user.role !== 'SUPER_ADMIN'}>
+                    <option key={k} value={k} disabled={!canAssign(k as UserRole)}>
                       {lbl}
                     </option>
                   ))}
                 </select>
               </div>
               <div>
-                <label className="mb-1 block font-medium text-[#252525]">Initial Password (min 6 chars) *</label>
-                <input type="password" required minLength={6} value={newForm.password} onChange={(e) => setNewForm({ ...newForm, password: e.target.value })} className="w-full rounded-lg border border-[#D8CFBC] px-3 py-2" />
+                <label className="mb-1 block font-medium text-[#252525]">Temporary Password (min 8 characters; they choose their own at first sign-in) *</label>
+                <input type="password" required minLength={MIN_PASSWORD_LENGTH} value={newForm.password} onChange={(e) => setNewForm({ ...newForm, password: e.target.value })} className="w-full rounded-lg border border-[#D8CFBC] px-3 py-2" />
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button type="button" onClick={() => setShowAddModal(false)} className="btn-outline px-4 py-2">Cancel</button>
@@ -326,20 +336,20 @@ export const StaffManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               </div>
             </form>
           </div>
-        </div>
+        </ModalOverlay>
       )}
 
       {/* Reset Password Modal */}
       {resetUserId && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#172438]/70 p-4 backdrop-blur-xs">
+        <ModalOverlay onClose={() => setResetUserId(null)}>
           <div className="w-full max-w-sm overflow-hidden rounded-2xl border border-[#C5A04A]/40 bg-white shadow-2xl">
             <div className="border-b border-[#C5A04A]/30 bg-[#172438] px-5 py-3.5 text-white">
               <h3 className="font-display text-base font-semibold">Reset User Password</h3>
             </div>
             <form onSubmit={submitResetPassword} className="space-y-3 p-5 text-xs">
               <div>
-                <label className="mb-1 block font-medium text-[#252525]">New Password (min 6 chars)</label>
-                <input type="password" required minLength={6} value={resetPassword} onChange={(e) => setResetPassword(e.target.value)} className="w-full rounded-lg border border-[#D8CFBC] px-3 py-2" />
+                <label className="mb-1 block font-medium text-[#252525]">New Password (min 8 characters)</label>
+                <input type="password" required minLength={MIN_PASSWORD_LENGTH} value={resetPassword} onChange={(e) => setResetPassword(e.target.value)} className="w-full rounded-lg border border-[#D8CFBC] px-3 py-2" />
               </div>
               <div className="flex justify-end gap-2 pt-1">
                 <button type="button" onClick={() => setResetUserId(null)} className="btn-outline px-4 py-2">Cancel</button>
@@ -347,7 +357,7 @@ export const StaffManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               </div>
             </form>
           </div>
-        </div>
+        </ModalOverlay>
       )}
     </div>
   );

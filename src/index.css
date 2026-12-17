@@ -138,3 +138,213 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #B59652;
 }
+
+/* ---------------------------------------------------------------------------
+   Dialogs: centred on computers, bottom sheets on phones
+   --------------------------------------------------------------------------- */
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background: rgba(23, 36, 56, 0.65);
+  outline: none;
+}
+
+.modal-overlay > div {
+  max-height: 92dvh;
+  overflow-y: auto;
+}
+
+.toast {
+  position: fixed;
+  right: 1rem;
+  bottom: 1rem;
+  z-index: 60;
+  max-width: 24rem;
+}
+
+.bottom-nav {
+  position: fixed;
+  inset: auto 0 0;
+  z-index: 40;
+  display: flex;
+  padding-bottom: env(safe-area-inset-bottom);
+  background: #FFFFFF;
+  border-top: 1px solid var(--brand-border);
+}
+
+.bottom-nav > button {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 8px 0 6px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+@media (min-width: 1024px) {
+  .bottom-nav {
+    display: none;
+  }
+}
+
+@media (max-width: 1023px) {
+  .app-header {
+    padding-top: calc(0.75rem + env(safe-area-inset-top));
+  }
+
+  .app-sidebar {
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  /* Keep the end of the page clear of the bottom navigation */
+  .app-main {
+    padding-bottom: calc(5.5rem + env(safe-area-inset-bottom));
+  }
+
+  .toast {
+    left: 1rem;
+    bottom: calc(5rem + env(safe-area-inset-bottom));
+    max-width: none;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Phones (same breakpoint as useIsPhone)
+   --------------------------------------------------------------------------- */
+@media (max-width: 767px) {
+  /* iPhones zoom the page when a focused field has text smaller than 16px */
+  input:not([type="checkbox"]):not([type="radio"]),
+  select,
+  textarea {
+    font-size: 16px;
+    min-height: 44px;
+    max-width: 100%;
+  }
+
+  input[type="checkbox"],
+  input[type="radio"] {
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+  }
+
+  button,
+  .tap-target {
+    min-height: 40px;
+  }
+
+  button[aria-label] {
+    min-width: 40px;
+  }
+
+  .text-xs {
+    font-size: 13px;
+  }
+
+  .text-\[11px\],
+  .text-\[10px\] {
+    font-size: 12px;
+  }
+
+  /* Long rows of tabs and filters scroll sideways instead of stacking up */
+  .tab-row {
+    flex-wrap: nowrap;
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .tab-row::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tab-row > * {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .modal-overlay {
+    align-items: flex-end;
+    padding: 0;
+  }
+
+  .modal-overlay > div {
+    max-width: none;
+    padding-bottom: env(safe-area-inset-bottom);
+    border-radius: 1rem 1rem 0 0;
+    animation: sheet-up 180ms ease-out;
+  }
+
+  /* Tables become a list of cards; labels come from ResponsiveTable */
+  .table-cards {
+    overflow-x: visible;
+  }
+
+  .table-cards table,
+  .table-cards tbody,
+  .table-cards tr {
+    display: block;
+  }
+
+  .table-cards thead {
+    display: none;
+  }
+
+  .table-cards tr {
+    padding: 0.75rem 1rem;
+  }
+
+  .table-cards td {
+    display: flow-root;
+    padding: 0.25rem 0;
+    text-align: right;
+    overflow-wrap: break-word;
+  }
+
+  .table-cards td > .flex {
+    justify-content: flex-end;
+  }
+
+  .table-cards td::before {
+    content: attr(data-label);
+    float: left;
+    max-width: 45%;
+    margin-right: 1rem;
+    font-size: 12px;
+    font-weight: 500;
+    color: #6B6860;
+    text-align: left;
+  }
+
+  .table-cards tr.text-white td::before {
+    color: #D8CFBC;
+  }
+
+  .table-cards td[colspan] {
+    text-align: center;
+  }
+
+  .table-cards td[colspan]::before {
+    content: none;
+  }
+}
+
+@keyframes sheet-up {
+  from {
+    transform: translateY(100%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .modal-overlay > div {
+    animation: none;
+  }
+}

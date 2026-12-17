@@ -198,6 +198,13 @@ function slotTimes({ venueSlots: s }: SystemSettings, slot: VenueSlot) {
 const listPrice = (venue: Row, slot: VenueSlot): number =>
   ({ MORNING: venue.morning_base_price, EVENING: venue.evening_base_price, FULL_DAY: venue.full_day_base_price })[slot];
 
+/** The only price available to staff who may not set prices themselves. */
+function staffPrice(venue: Row, slot: VenueSlot): number {
+  const price = listPrice(venue, slot);
+  if (!(price > 0)) throw new HttpError(400, 'No price is set for this slot. Ask a manager to set one first.');
+  return price;
+}
+
 function assertVenueCapacity(venue: Row, guests: number): void {
   if (guests > venue.capacity) {
     throw new HttpError(400, `${venue.name} holds at most ${venue.capacity} guests (${guests} entered)`);
@@ -230,8 +237,8 @@ venuesRouter.post('/bookings', canManageBookings, async (req, res) => {
     const venue = await tx.venues.lock(d.venueId);
     if (!venue || !venue.is_active) throw new HttpError(404, 'Selected venue was not found or is inactive');
     assertVenueCapacity(venue, d.guestCount);
-    if (!permissions.setPrices && d.agreedAmount !== listPrice(venue, d.slot)) {
-      throw new HttpError(403, `You cannot change prices. The price for this slot is ₹${listPrice(venue, d.slot)}.`);
+    if (!permissions.setPrices && d.agreedAmount !== staffPrice(venue, d.slot)) {
+      throw new HttpError(403, `You cannot change prices. The price for this slot is ₹${staffPrice(venue, d.slot)}.`);
     }
     await assertVenueSlotFree(tx, venue.id, d.eventDate, d.slot);
 
@@ -322,15 +329,20 @@ venuesRouter.put('/bookings/:id', canManageBookings, async (req, res) => {
     const eventDate = d.eventDate ?? existing.event_date;
     const slot = (d.slot ?? existing.slot) as VenueSlot;
     const guestCount = d.guestCount ?? existing.guest_count;
-    const agreedAmount = d.agreedAmount !== undefined ? roundMoney(d.agreedAmount) : existing.agreed_amount;
     const moved = venueId !== existing.venue_id || eventDate !== existing.event_date || slot !== existing.slot;
     assertTypeMatchesSlot(d.bookingType, slot);
 
     const venue = await tx.venues.lock(venueId);
     if (!venue) throw new HttpError(404, 'Venue not found');
     if (guestCount !== existing.guest_count || venueId !== existing.venue_id) assertVenueCapacity(venue, guestCount);
-    if (!permissions.setPrices && agreedAmount !== existing.agreed_amount && !(moved && agreedAmount === listPrice(venue, slot))) {
-      throw new HttpError(403, 'You do not have permission to change prices');
+    let agreedAmount = d.agreedAmount !== undefined ? roundMoney(d.agreedAmount) : (existing.agreed_amount as number);
+    if (!permissions.setPrices) {
+      // A different slot or venue costs its own list price; otherwise the agreed price stays.
+      const fixedPrice = venueId !== existing.venue_id || slot !== existing.slot ? staffPrice(venue, slot) : existing.agreed_amount;
+      if (d.agreedAmount !== undefined && agreedAmount !== fixedPrice) {
+        throw new HttpError(403, 'You do not have permission to change prices');
+      }
+      agreedAmount = fixedPrice;
     }
     if (moved) {
       if (!venue.is_active) throw new HttpError(400, 'This venue is inactive');

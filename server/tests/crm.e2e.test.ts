@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import ExcelJS from 'exceljs';
-import { MongoMemoryReplSet } from 'mongodb-memory-server';
+import { MongoMemoryReplSet } from 'mongodb-memory-server-core';
 import { ReportType } from '../../shared/types.js';
 import { closeDb, getDb } from '../db/connection.js';
 import { resetReadyState } from '../db/schema.js';
@@ -681,16 +681,19 @@ test('Novus CRM End-to-End Suite', async (t) => {
     assert.equal(rcpt.status, 200);
     assert.ok(rcpt.headers.get('content-type')?.includes('application/pdf'));
     assert.equal((rcpt.data as Buffer).subarray(0, 5).toString(), '%PDF-');
+    assert.equal((rcpt.data as Buffer).toString('latin1').match(/\/Type \/Page\b/g)?.length, 1, 'should fit on one page');
 
     const venueConf = await admin.request('GET', `/api/venues/bookings/${morningBookingId}/confirmation.pdf`);
     assert.equal(venueConf.status, 200);
     assert.ok(venueConf.headers.get('content-type')?.includes('application/pdf'));
     assert.equal((venueConf.data as Buffer).subarray(0, 5).toString(), '%PDF-');
+    assert.equal((venueConf.data as Buffer).toString('latin1').match(/\/Type \/Page\b/g)?.length, 1, 'should fit on one page');
 
     const hmsConf = await admin.request('GET', `/api/homestay/bookings/${homestayBooking1Id}/confirmation.pdf`);
     assert.equal(hmsConf.status, 200);
     assert.ok(hmsConf.headers.get('content-type')?.includes('application/pdf'));
     assert.equal((hmsConf.data as Buffer).subarray(0, 5).toString(), '%PDF-');
+    assert.equal((hmsConf.data as Buffer).toString('latin1').match(/\/Type \/Page\b/g)?.length, 1, 'should fit on one page');
 
     const allReports: ReportType[] = [
       'daily_bookings',
@@ -780,25 +783,30 @@ test('Novus CRM End-to-End Suite', async (t) => {
     assert.equal(lookup.data.customer.name, 'Aarav Sharma');
     assert.equal(lookup.data.customer.email, null);
 
-    const cheap = await staff.request('POST', '/api/venues/bookings', {
-      venueId,
-      customerName: 'Cheap Deal',
-      primaryPhone: '9700000001',
-      eventName: 'Underpriced',
-      eventType: 'Wedding',
-      eventDate: dec(5),
-      bookingType: 'HALF_DAY',
-      slot: 'MORNING',
-      guestCount: 10,
-      agreedAmount: 1,
-    });
+    const stay = (body: object) =>
+      staff.request('POST', '/api/homestay/bookings', {
+        customerName: 'Walk In',
+        mobileNumber: '9700000001',
+        propertyId,
+        roomIds: [room102Id],
+        checkInDate: dec(8),
+        checkOutDate: dec(9),
+        adults: 1,
+        ...body,
+      });
+    const cheap = await stay({ agreedPrice: 1 });
     assert.equal(cheap.status, 403);
-
-    const refund = await staff.request('POST', `/api/venues/bookings/${morningBookingId}/cancel`, {
+    assert.match(cheap.data.error, /change prices/);
+    assert.match((await stay({ discountAmount: 500 })).data.error, /discounts/);
+    assert.match((await stay({ advanceAmount: 500 })).data.error, /record payments/);
+    const normal = await stay({});
+    assert.equal(normal.status, 201);
+    const refund = await staff.request('POST', `/api/homestay/bookings/${normal.data.booking.id}/status`, {
+      status: 'CANCELLED',
       refundAmount: 100,
-      cancellationReason: 'Trying a refund',
     });
     assert.equal(refund.status, 403);
+    assert.match(refund.data.error, /issue refunds/);
   });
 
   await t.test('Repeat bookings keep saved customer details, even when a form sends blanks or masks', async () => {

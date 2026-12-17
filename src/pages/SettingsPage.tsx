@@ -9,6 +9,8 @@ import {
   UserRole,
 } from '@shared/types';
 import { apiFetch } from '../lib/api';
+import { ResponsiveTable } from '../components/ResponsiveTable';
+import { showError } from '../components/Toaster';
 
 const WEEKDAYS = [
   { day: 0, label: 'Sun' },
@@ -42,9 +44,9 @@ export const SettingsPage: React.FC<{
       });
       setSettings(res.settings);
       onSettingsUpdated(res.settings);
-      setMsg(`Saved ${section} configuration.`);
+      setMsg('Settings saved.');
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : 'Failed to save settings');
+      showError(err, 'Failed to save settings');
     } finally {
       setBusySection(null);
     }
@@ -55,6 +57,7 @@ export const SettingsPage: React.FC<{
   }
 
   const canEdit = user.permissions.manageSettings;
+  const canEditRoles = canEdit && ['SUPER_ADMIN', 'ADMINISTRATOR'].includes(user.role);
 
   return (
     <div className="space-y-6">
@@ -65,7 +68,7 @@ export const SettingsPage: React.FC<{
       )}
 
       {/* Business Settings */}
-      <section className="card-brand p-6 space-y-4">
+      <section className="card-brand space-y-4 p-4 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="font-display text-base font-bold text-[#172438]">Business & Currency Settings</h3>
@@ -106,7 +109,7 @@ export const SettingsPage: React.FC<{
       </section>
 
       {/* Venue Slot Timings */}
-      <section className="card-brand p-6 space-y-4">
+      <section className="card-brand space-y-4 p-4 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="font-display text-base font-bold text-[#172438]">Venue Half-Day & Full-Day Slot Timings</h3>
@@ -161,7 +164,7 @@ export const SettingsPage: React.FC<{
 
       {/* Homestay Policies & Booking Prefixes */}
       <section className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <div className="card-brand p-6 space-y-4">
+        <div className="card-brand space-y-4 p-4 sm:p-6">
           <div className="flex items-center justify-between gap-2">
             <h3 className="font-display text-base font-bold text-[#172438]">Homestay Turnover & Pricing Policy</h3>
             {canEdit && (
@@ -220,7 +223,7 @@ export const SettingsPage: React.FC<{
           </div>
         </div>
 
-        <div className="card-brand p-6 space-y-4">
+        <div className="card-brand space-y-4 p-4 sm:p-6">
           <div className="flex items-center justify-between gap-2">
             <h3 className="font-display text-base font-bold text-[#172438]">Document & ID Prefixes</h3>
             {canEdit && (
@@ -254,14 +257,117 @@ export const SettingsPage: React.FC<{
         </div>
       </section>
 
+      {/* No-show policy and GST */}
+      <section className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <div className="card-brand space-y-4 p-4 sm:p-6">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h3 className="font-display text-base font-bold text-[#172438]">No-Show Charges</h3>
+              <p className="text-xs text-[#6B6860]">What a guest owes when they do not arrive. Applies from the next no-show.</p>
+            </div>
+            {canEdit && (
+              <button
+                disabled={busySection === 'noShowPolicy'}
+                onClick={() => saveSection('noShowPolicy', settings.noShowPolicy)}
+                className="btn-navy inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
+              >
+                <Save className="h-3.5 w-3.5 text-[#C5A04A]" /> Save
+              </button>
+            )}
+          </div>
+          <select
+            aria-label="No-show charge"
+            value={settings.noShowPolicy.charge}
+            onChange={(e) =>
+              setSettings({
+                ...settings,
+                noShowPolicy: { ...settings.noShowPolicy, charge: e.target.value as SystemSettings['noShowPolicy']['charge'] },
+              })
+            }
+            className="w-full rounded-lg border px-3 py-2 text-xs"
+          >
+            <option value="ADVANCE_ONLY">Keep only what they already paid</option>
+            <option value="FULL_AMOUNT">Charge the full booking amount</option>
+            <option value="FIXED_FEE">Charge a fixed fee</option>
+          </select>
+          {settings.noShowPolicy.charge === 'FIXED_FEE' && (
+            <label className="block text-xs font-medium text-[#252525]">
+              <span className="mb-1 block">Fixed fee (₹)</span>
+              <input
+                type="number"
+                min={0}
+                value={settings.noShowPolicy.fixedFee}
+                onChange={(e) =>
+                  setSettings({ ...settings, noShowPolicy: { ...settings.noShowPolicy, fixedFee: Number(e.target.value) } })
+                }
+                className="w-full rounded-lg border px-3 py-2"
+              />
+            </label>
+          )}
+        </div>
+
+        <div className="card-brand space-y-4 p-4 sm:p-6">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h3 className="font-display text-base font-bold text-[#172438]">GST on Invoices</h3>
+              <p className="text-xs text-[#6B6860]">
+                Prices are treated as GST-inclusive. New bookings store these rates and PDFs show the CGST and SGST split.
+                Confirm the rates with your accountant.
+              </p>
+            </div>
+            {canEdit && (
+              <button
+                disabled={busySection === 'tax'}
+                onClick={() => saveSection('tax', settings.tax)}
+                className="btn-navy inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
+              >
+                <Save className="h-3.5 w-3.5 text-[#C5A04A]" /> Save
+              </button>
+            )}
+          </div>
+          <label className="flex items-center gap-2 text-xs text-[#252525]">
+            <input
+              type="checkbox"
+              checked={settings.tax.enabled}
+              onChange={(e) => setSettings({ ...settings, tax: { ...settings.tax, enabled: e.target.checked } })}
+              className="accent-[#C5A04A]"
+            />
+            Show GST on new bookings
+          </label>
+          {settings.tax.enabled && (
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              {(
+                [
+                  ['venueRatePct', 'Venue rate (%)'],
+                  ['homestayRatePct', 'Homestay rate (%)'],
+                ] as const
+              ).map(([key, label]) => (
+                <label key={key} className="block font-medium text-[#252525]">
+                  <span className="mb-1 block">{label}</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step="0.01"
+                    value={settings.tax[key]}
+                    onChange={(e) => setSettings({ ...settings, tax: { ...settings.tax, [key]: Number(e.target.value) } })}
+                    className="w-full rounded-lg border px-3 py-2"
+                  />
+                </label>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
+
       {/* Configurable Role Permissions Matrix */}
-      <section className="card-brand p-6 space-y-4">
+      <section className="card-brand space-y-4 p-4 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="font-display text-base font-bold text-[#172438]">Configurable Role-Based Access Control (RBAC)</h3>
             <p className="text-xs text-[#6B6860]">Control module access and sensitive financial/customer data visibility per role</p>
           </div>
-          {canEdit && (
+          {canEditRoles && (
             <button
               disabled={busySection === 'rolePermissions'}
               onClick={() => saveSection('rolePermissions', settings.rolePermissions)}
@@ -271,7 +377,7 @@ export const SettingsPage: React.FC<{
             </button>
           )}
         </div>
-        <div className="overflow-x-auto rounded-xl border border-[#E5DEC9]">
+        <ResponsiveTable className="rounded-xl border border-[#E5DEC9]">
           <table className="w-full text-left text-xs">
             <thead className="border-b border-[#C5A04A]/40 bg-[#172438] text-[#FAF8F2]">
               <tr>
@@ -290,7 +396,7 @@ export const SettingsPage: React.FC<{
                   </td>
                   {(['SUPER_ADMIN', 'ADMINISTRATOR', 'BOOKING_MANAGER', 'ACCOUNTS_MANAGER', 'STAFF'] as UserRole[]).map((role) => {
                     const checked = settings.rolePermissions[role]?.[perm.key] ?? false;
-                    const locked = role === 'SUPER_ADMIN' || !canEdit;
+                    const locked = role === 'SUPER_ADMIN' || !canEditRoles;
                     return (
                       <td key={role} className="px-3 py-2.5 text-center">
                         <input
@@ -319,7 +425,7 @@ export const SettingsPage: React.FC<{
               ))}
             </tbody>
           </table>
-        </div>
+        </ResponsiveTable>
       </section>
     </div>
   );

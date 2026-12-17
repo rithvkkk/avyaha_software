@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { apiFetch } from '../lib/api';
 import { formatDateDisplay, formatINR } from '../lib/format';
+import { ResponsiveTable } from '../components/ResponsiveTable';
 
 interface ProfitabilityResponse {
   range: { startDate: string; endDate: string; label: string };
@@ -96,7 +97,7 @@ export const ProfitabilityPage: React.FC = () => {
       </div>
 
       {/* 4 Profitability Views */}
-      <div className="flex flex-wrap gap-2 border-b border-[#E5DEC9] pb-3">
+      <div className="tab-row flex flex-wrap gap-2 border-b border-[#E5DEC9] pb-3">
         {[
           { id: 'overall', label: '1. Overall Business' },
           { id: 'venue', label: '2. Venue Operations' },
@@ -129,6 +130,7 @@ export const ProfitabilityPage: React.FC = () => {
               </div>
 
               <div className="card-brand overflow-hidden">
+                <ResponsiveTable>
                 <table className="w-full text-left text-xs">
                   <thead className="border-b border-[#E5DEC9] bg-[#EDE6D8]/70 text-[#172438]">
                     <tr>
@@ -165,6 +167,7 @@ export const ProfitabilityPage: React.FC = () => {
                     </tr>
                   </tbody>
                 </table>
+                </ResponsiveTable>
               </div>
             </div>
           )}
@@ -179,6 +182,7 @@ export const ProfitabilityPage: React.FC = () => {
               </div>
 
               <div className="card-brand overflow-hidden">
+                <ResponsiveTable>
                 <table className="w-full text-left text-xs">
                   <thead className="border-b border-[#E5DEC9] bg-[#EDE6D8]/70 text-[#172438]">
                     <tr>
@@ -203,6 +207,7 @@ export const ProfitabilityPage: React.FC = () => {
                     ))}
                   </tbody>
                 </table>
+                </ResponsiveTable>
               </div>
             </div>
           )}
@@ -217,6 +222,7 @@ export const ProfitabilityPage: React.FC = () => {
               </div>
 
               <div className="card-brand overflow-hidden">
+                <ResponsiveTable>
                 <table className="w-full text-left text-xs">
                   <thead className="border-b border-[#E5DEC9] bg-[#EDE6D8]/70 text-[#172438]">
                     <tr>
@@ -241,12 +247,14 @@ export const ProfitabilityPage: React.FC = () => {
                     ))}
                   </tbody>
                 </table>
+                </ResponsiveTable>
               </div>
             </div>
           )}
 
           {viewTab === 'properties' && (
             <div className="card-brand overflow-hidden">
+              <ResponsiveTable>
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-[#E5DEC9] bg-[#EDE6D8]/70 text-[#172438]">
                   <tr>
@@ -285,6 +293,7 @@ export const ProfitabilityPage: React.FC = () => {
                   )}
                 </tbody>
               </table>
+              </ResponsiveTable>
             </div>
           )}
         </>

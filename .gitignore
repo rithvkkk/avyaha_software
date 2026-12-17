@@ -9,3 +9,4 @@ data/
 storage/
 .DS_Store
 *.log
+backups/

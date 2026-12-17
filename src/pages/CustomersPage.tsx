@@ -1,8 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Search, UserCheck, X } from 'lucide-react';
 import { AuthUser } from '@shared/types';
+import { useDebounced } from '../lib/hooks';
 import { apiFetch } from '../lib/api';
 import { bookingStatusBadgeClass, formatDateDisplay, formatEnumLabel, formatINR, paymentStatusBadgeClass } from '../lib/format';
+import { EmptyText } from '../components/EmptyText';
+import { ModalOverlay } from '../components/ModalOverlay';
+import { ResponsiveTable } from '../components/ResponsiveTable';
+import { showError } from '../components/Toaster';
 
 interface CustomerItem {
   id: string;
@@ -30,6 +35,7 @@ interface CustomerProfile {
 export const CustomersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [customers, setCustomers] = useState<CustomerItem[]>([]);
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebounced(search);
   const [selectedProfile, setSelectedProfile] = useState<CustomerProfile | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
   const [form, setForm] = useState({ name: '', phone: '', alternatePhone: '', email: '', address: '', notes: '' });
@@ -37,14 +43,14 @@ export const CustomersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   async function load() {
     const res = await apiFetch<{ customers: CustomerItem[] }>(
-      `/api/customers?search=${encodeURIComponent(search)}`
+      `/api/customers?search=${encodeURIComponent(debouncedSearch)}`
     );
     setCustomers(res.customers);
   }
 
   useEffect(() => {
     load();
-  }, [search]);
+  }, [debouncedSearch]);
 
   async function openProfile(id: string) {
     const res = await apiFetch<CustomerProfile>(`/api/customers/${id}`);
@@ -66,7 +72,7 @@ export const CustomersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       }
       await load();
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : 'Failed to save customer');
+      showError(err, 'Failed to save customer');
     }
   }
 
@@ -99,7 +105,7 @@ export const CustomersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       )}
 
       <div className="card-brand overflow-hidden">
-        <div className="overflow-x-auto">
+        <ResponsiveTable>
           <table className="w-full text-left text-xs">
             <thead className="border-b border-[#E5DEC9] bg-[#EDE6D8]/70 text-[#172438]">
               <tr>
@@ -117,7 +123,7 @@ export const CustomersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               {customers.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="px-4 py-10 text-center text-[#7A7467]">
-                    No customer records yet. Customers are created automatically on booking or manually above.
+                    <EmptyText>No customer records yet. Customers are created automatically on booking or manually above.</EmptyText>
                   </td>
                 </tr>
               ) : (
@@ -146,21 +152,21 @@ export const CustomersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               )}
             </tbody>
           </table>
-        </div>
+        </ResponsiveTable>
       </div>
 
       {/* Add/Edit Customer Modal */}
       {showAddModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#172438]/60 p-4">
+        <ModalOverlay onClose={() => setShowAddModal(false)}>
           <div className="w-full max-w-md rounded-2xl border border-[#E5DEC9] bg-white p-6 shadow-xl">
             <div className="mb-4 flex items-center justify-between">
               <h3 className="font-display text-base font-bold text-[#252525]">Add / Deduplicate Customer</h3>
-              <button onClick={() => setShowAddModal(false)} className="rounded-lg p-1 text-[#7A7467]"><X className="h-5 w-5" /></button>
+              <button onClick={() => setShowAddModal(false)} className="rounded-lg p-1 text-[#7A7467]" aria-label="Close"><X className="h-5 w-5" /></button>
             </div>
             <form onSubmit={handleSaveCustomer} className="space-y-3 text-xs">
               <div>
                 <label className="mb-1 block font-medium text-[#252525]">Mobile Number *</label>
-                <input required value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} placeholder="Automatically matches existing customers" className="w-full rounded-lg border px-3 py-2" />
+                <input required type="tel" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} placeholder="Automatically matches existing customers" className="w-full rounded-lg border px-3 py-2" />
               </div>
               <div>
                 <label className="mb-1 block font-medium text-[#252525]">Customer Name *</label>
@@ -168,7 +174,7 @@ export const CustomersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               </div>
               <div>
                 <label className="mb-1 block font-medium text-[#252525]">Alternate Number</label>
-                <input value={form.alternatePhone} onChange={(e) => setForm({ ...form, alternatePhone: e.target.value })} className="w-full rounded-lg border px-3 py-2" />
+                <input type="tel" value={form.alternatePhone} onChange={(e) => setForm({ ...form, alternatePhone: e.target.value })} className="w-full rounded-lg border px-3 py-2" />
               </div>
               <div>
                 <label className="mb-1 block font-medium text-[#252525]">Email</label>
@@ -188,12 +194,12 @@ export const CustomersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               </div>
             </form>
           </div>
-        </div>
+        </ModalOverlay>
       )}
 
       {/* Customer Profile Modal */}
       {selectedProfile && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#172438]/65 p-4">
+        <ModalOverlay onClose={() => setSelectedProfile(null)}>
           <div className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[#E5DEC9] bg-white shadow-2xl">
             <div className="flex items-center justify-between border-b-2 border-[#C5A04A] bg-[#172438] px-6 py-4 text-white">
               <div className="flex items-center gap-3">
@@ -205,7 +211,7 @@ export const CustomersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   </p>
                 </div>
               </div>
-              <button onClick={() => setSelectedProfile(null)} className="rounded-lg p-1 text-[#DCD4C3] hover:text-white"><X className="h-5 w-5" /></button>
+              <button onClick={() => setSelectedProfile(null)} className="rounded-lg p-1 text-[#DCD4C3] hover:text-white" aria-label="Close"><X className="h-5 w-5" /></button>
             </div>
             <div className="flex-1 overflow-y-auto p-6 space-y-5 text-xs">
               <div className="grid grid-cols-3 gap-3">
@@ -281,7 +287,7 @@ export const CustomersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               </div>
             </div>
           </div>
-        </div>
+        </ModalOverlay>
       )}
     </div>
   );

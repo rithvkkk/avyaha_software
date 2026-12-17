@@ -18,7 +18,8 @@ import {
   X,
 } from 'lucide-react';
 import { AuthUser, PermissionKey, USER_ROLE_LABELS } from '@shared/types';
-import { apiFetch } from '../lib/api';
+import { ChangePasswordForm } from './ChangePasswordForm';
+import { ModalOverlay } from './ModalOverlay';
 
 export type NavSection =
   | 'dashboard'
@@ -56,6 +57,14 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
+// The pages used most while away from a desk; everything else is under "More".
+const BOTTOM_TABS: Array<Pick<NavItem, 'id' | 'label' | 'icon'>> = [
+  { id: 'dashboard', label: 'Home', icon: LayoutDashboard },
+  { id: 'calendar', label: 'Calendar', icon: CalendarDays },
+  { id: 'venue', label: 'Venue', icon: Building2 },
+  { id: 'homestay', label: 'Homestay', icon: Home },
+];
+
 interface LayoutProps {
   user: AuthUser;
   businessName: string;
@@ -75,10 +84,6 @@ export const Layout: React.FC<LayoutProps> = ({
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [showPwModal, setShowPwModal] = useState(false);
-  const [curPw, setCurPw] = useState('');
-  const [newPw, setNewPw] = useState('');
-  const [pwMsg, setPwMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [pwBusy, setPwBusy] = useState(false);
 
   const visibleNav = NAV_ITEMS.filter((item) => {
     if (item.id === 'staff') {
@@ -87,33 +92,21 @@ export const Layout: React.FC<LayoutProps> = ({
     if (item.id === 'settings') {
       return user.permissions.manageSettings || user.role === 'SUPER_ADMIN' || user.role === 'ADMINISTRATOR';
     }
+    // These pages list bookings, which need one of these permissions.
+    if (item.id === 'venue' || item.id === 'homestay' || item.id === 'all-bookings') {
+      const p = user.permissions;
+      return p.viewCalendar || p.manageVenueBookings || p.manageHomestayBookings;
+    }
     if (!item.requiredPerm) return true;
     return user.permissions[item.requiredPerm] === true;
   });
 
+  const tabs = BOTTOM_TABS.filter((t) => visibleNav.some((n) => n.id === t.id));
+
   const activeLabel = NAV_ITEMS.find((n) => n.id === activeSection)?.label || 'AVYAHA VENTURES';
 
-  async function handleChangePassword(e: React.FormEvent) {
-    e.preventDefault();
-    setPwBusy(true);
-    setPwMsg(null);
-    try {
-      await apiFetch('/api/auth/change-password', {
-        method: 'POST',
-        body: JSON.stringify({ currentPassword: curPw, newPassword: newPw }),
-      });
-      setPwMsg({ type: 'ok', text: 'Password updated successfully.' });
-      setCurPw('');
-      setNewPw('');
-    } catch (err: unknown) {
-      setPwMsg({ type: 'err', text: err instanceof Error ? err.message : 'Failed to update password' });
-    } finally {
-      setPwBusy(false);
-    }
-  }
-
-  const SidebarContent = () => (
-    <div className="flex h-full flex-col bg-[#172438] text-[#EDE6D8]">
+  const sidebar = (
+    <div className="app-sidebar flex h-full flex-col bg-[#172438] text-[#EDE6D8]">
       {/* Official Brand Crest Header */}
       <div className="flex items-center justify-between border-b border-white/10 px-4 py-4">
         <div className="flex items-center gap-3 min-w-0">
@@ -179,7 +172,6 @@ export const Layout: React.FC<LayoutProps> = ({
         <div className="grid grid-cols-2 gap-1.5">
           <button
             onClick={() => {
-              setPwMsg(null);
               setShowPwModal(true);
             }}
             className="flex items-center justify-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-[#EDE6D8] hover:bg-white/10 hover:text-white"
@@ -204,7 +196,7 @@ export const Layout: React.FC<LayoutProps> = ({
       {/* Desktop persistent sidebar */}
       <aside className="hidden w-64 shrink-0 border-r border-[#E5DEC9] lg:block">
         <div className="sticky top-0 h-screen">
-          <SidebarContent />
+          {sidebar}
         </div>
       </aside>
 
@@ -216,22 +208,15 @@ export const Layout: React.FC<LayoutProps> = ({
             onClick={() => setMobileMenuOpen(false)}
           />
           <div className="relative z-10 w-72 max-w-[85vw]">
-            <SidebarContent />
+            {sidebar}
           </div>
         </div>
       )}
 
       {/* Main Content */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-30 flex items-center justify-between border-b border-[#E5DEC9] bg-white/95 px-4 py-3 backdrop-blur-sm sm:px-6">
+        <header className="app-header sticky top-0 z-30 flex items-center justify-between border-b border-[#E5DEC9] bg-white/95 px-4 py-3 backdrop-blur-sm sm:px-6">
           <div className="flex items-center gap-3">
-            <button
-              onClick={() => setMobileMenuOpen(true)}
-              className="rounded-lg border border-[#DCD3BE] p-2 text-[#252525] hover:bg-[#FAF8F2] lg:hidden"
-              aria-label="Open navigation"
-            >
-              <Menu className="h-5 w-5" />
-            </button>
             <div>
               <h1 className="font-display text-lg font-bold tracking-tight text-[#252525] sm:text-xl">
                 {activeLabel}
@@ -250,12 +235,38 @@ export const Layout: React.FC<LayoutProps> = ({
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-6">{children}</main>
+        <main className="app-main flex-1 p-3 sm:p-6">{children}</main>
       </div>
+
+      {/* Phone navigation, within thumb reach */}
+      <nav className="bottom-nav lg:hidden" aria-label="Main">
+        {tabs.map((t) => {
+          const Icon = t.icon;
+          const active = activeSection === t.id;
+          return (
+            <button
+              key={t.id}
+              onClick={() => onSelectSection(t.id)}
+              aria-current={active ? 'page' : undefined}
+              className={active ? 'text-[#8B6B1E]' : 'text-[#5C5852]'}
+            >
+              <Icon className="h-5 w-5" />
+              {t.label}
+            </button>
+          );
+        })}
+        <button
+          onClick={() => setMobileMenuOpen(true)}
+          className={tabs.some((t) => t.id === activeSection) ? 'text-[#5C5852]' : 'text-[#8B6B1E]'}
+        >
+          <Menu className="h-5 w-5" />
+          More
+        </button>
+      </nav>
 
       {/* Change Password Modal */}
       {showPwModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#172438]/60 p-4">
+        <ModalOverlay onClose={() => setShowPwModal(false)}>
           <div className="w-full max-w-md rounded-2xl border border-[#E5DEC9] bg-white p-6 shadow-2xl">
             <div className="mb-4 flex items-center justify-between">
               <h3 className="font-display text-base font-bold text-[#252525]">Change Account Password</h3>
@@ -266,58 +277,13 @@ export const Layout: React.FC<LayoutProps> = ({
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <form onSubmit={handleChangePassword} className="space-y-4">
-              {pwMsg && (
-                <div
-                  className={`rounded-xl px-3 py-2 text-xs font-medium ${
-                    pwMsg.type === 'ok'
-                      ? 'bg-[#EAF5EE] text-[#1E6B43] border border-[#BFE2CD]'
-                      : 'bg-[#FBECEC] text-[#9E3A3A] border border-[#E8C1C1]'
-                  }`}
-                >
-                  {pwMsg.text}
-                </div>
-              )}
-              <div>
-                <label className="mb-1 block text-xs font-medium text-[#252525]">Current Password</label>
-                <input
-                  type="password"
-                  required
-                  value={curPw}
-                  onChange={(e) => setCurPw(e.target.value)}
-                  className="w-full rounded-lg border px-3 py-2 text-sm"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-[#252525]">New Password (min 6 chars)</label>
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={newPw}
-                  onChange={(e) => setNewPw(e.target.value)}
-                  className="w-full rounded-lg border px-3 py-2 text-sm"
-                />
-              </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowPwModal(false)}
-                  className="btn-outline rounded-lg px-4 py-2 text-xs"
-                >
-                  Close
-                </button>
-                <button
-                  type="submit"
-                  disabled={pwBusy}
-                  className="btn-gold rounded-lg px-4 py-2 text-xs"
-                >
-                  {pwBusy ? 'Saving...' : 'Update Password'}
-                </button>
-              </div>
-            </form>
+            <ChangePasswordForm>
+              <button type="button" onClick={() => setShowPwModal(false)} className="btn-outline rounded-lg px-4 py-2 text-xs">
+                Close
+              </button>
+            </ChangePasswordForm>
           </div>
-        </div>
+        </ModalOverlay>
       )}
     </div>
   );

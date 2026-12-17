@@ -16,7 +16,8 @@ import {
   X,
 } from 'lucide-react';
 import { AuthUser, COMMON_FACILITIES, PAYMENT_METHOD_LABELS, PaymentMethod } from '@shared/types';
-import { apiFetch } from '../lib/api';
+import { useDebounced } from '../lib/hooks';
+import { apiFetch, saveBooking, uploadFiles } from '../lib/api';
 import {
   addDaysLocalYmd,
   bookingStatusBadgeClass,
@@ -27,6 +28,10 @@ import {
   todayLocalYmd,
 } from '../lib/format';
 import { HomestayBookingDetail, HomestayBookingDetailModal } from '../components/BookingModals';
+import { EmptyText } from '../components/EmptyText';
+import { ModalOverlay } from '../components/ModalOverlay';
+import { ResponsiveTable } from '../components/ResponsiveTable';
+import { showError } from '../components/Toaster';
 
 interface PropertyItem {
   id: string;
@@ -136,6 +141,7 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
 
   // Bookings list filters
   const [bkSearch, setBkSearch] = useState('');
+  const debouncedBkSearch = useDebounced(bkSearch);
   const [bkStatus, setBkStatus] = useState('');
   const [bkPropertyId, setBkPropertyId] = useState('');
   const [detailBookingId, setDetailBookingId] = useState<string | null>(null);
@@ -270,7 +276,7 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
     const q = new URLSearchParams();
     if (bkPropertyId) q.set('propertyId', bkPropertyId);
     if (bkStatus) q.set('status', bkStatus);
-    if (bkSearch) q.set('search', bkSearch);
+    if (debouncedBkSearch) q.set('search', debouncedBkSearch);
     const res = await apiFetch<{ bookings: HomestayBookingDetail[] }>(`/api/homestay/bookings?${q.toString()}`);
     setBookings(res.bookings);
   }
@@ -285,7 +291,7 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
 
   useEffect(() => {
     loadBookings();
-  }, [bkPropertyId, bkStatus, bkSearch]);
+  }, [bkPropertyId, bkStatus, debouncedBkSearch]);
 
   // Check available rooms for booking form dates
   useEffect(() => {
@@ -376,9 +382,7 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
         .filter((c) => c.label.trim() && Number(c.amount) > 0)
         .map((c) => ({ label: c.label.trim(), amount: Number(c.amount) }));
 
-      const res = await apiFetch<{ booking: HomestayBookingDetail }>('/api/homestay/bookings', {
-        method: 'POST',
-        body: JSON.stringify({
+      const res = await saveBooking<{ booking: HomestayBookingDetail }>('/api/homestay/bookings', 'POST', {
           customerName: bForm.customerName,
           mobileNumber: bForm.mobileNumber,
           alternateNumber: bForm.alternateNumber || null,
@@ -401,7 +405,6 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
           advanceTransactionRef: bForm.advanceTransactionRef || null,
           paymentDueDate: bForm.paymentDueDate || null,
           bookingNotes: bForm.bookingNotes || null,
-        }),
       });
       setBMsg({
         type: 'ok',
@@ -474,7 +477,7 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
       setEditingProp(null);
       await loadCore();
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : 'Failed to save property');
+      showError(err, 'Failed to save property');
     }
   }
 
@@ -508,23 +511,19 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
       setEditingRoom(null);
       await Promise.all([loadCore(), loadCalendar()]);
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : 'Failed to save room');
+      showError(err, 'Failed to save room');
     }
   }
 
   async function uploadPropertyPhotos(propId: string, files: FileList | null) {
     if (!files?.length) return;
-    const fd = new FormData();
-    Array.from(files).forEach((f) => fd.append('photos', f));
-    await apiFetch(`/api/homestay/properties/${propId}/photos`, { method: 'POST', body: fd });
+    await uploadFiles(`/api/homestay/properties/${propId}/photos`, 'photos', files);
     await loadCore();
   }
 
   async function uploadRoomPhotos(roomId: string, files: FileList | null) {
     if (!files?.length) return;
-    const fd = new FormData();
-    Array.from(files).forEach((f) => fd.append('photos', f));
-    await apiFetch(`/api/homestay/rooms/${roomId}/photos`, { method: 'POST', body: fd });
+    await uploadFiles(`/api/homestay/rooms/${roomId}/photos`, 'photos', files);
     await loadCore();
   }
 
@@ -541,7 +540,7 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
       setShowCatModal(false);
       await loadCore();
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : 'Failed to add category');
+      showError(err, 'Failed to add category');
     }
   }
 
@@ -562,7 +561,7 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
       setShowBlockModal(false);
       await loadCalendar();
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : 'Failed to block dates');
+      showError(err, 'Failed to block dates');
     }
   }
 
@@ -592,16 +591,20 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
         <StatBox label="Today Check-in / Out" value={kpis ? `${kpis.todaysCheckIns} / ${kpis.todaysCheckOuts}` : '—'} tone="sky" />
         <StatBox label="Occupancy %" value={kpis ? `${kpis.occupancyPct}%` : '—'} tone="indigo" />
         <StatBox label="Upcoming Reservations" value={kpis ? String(kpis.upcomingReservations) : '—'} />
-        <StatBox label="Homestay Revenue" value={kpis ? formatINR(kpis.totalRevenue) : '—'} tone="emerald" />
-        <StatBox label="Outstanding Payments" value={kpis ? formatINR(kpis.outstandingPayments) : '—'} tone="rose" />
+        {user.permissions.viewPayments && (
+          <>
+            <StatBox label="Homestay Revenue" value={kpis ? formatINR(kpis.totalRevenue) : '—'} tone="emerald" />
+            <StatBox label="Outstanding Payments" value={kpis ? formatINR(kpis.outstandingPayments) : '—'} tone="rose" />
+          </>
+        )}
       </div>
 
       {/* Navigation Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5DEC9] pb-3">
-        <div className="flex flex-wrap gap-2">
+        <div className="tab-row flex flex-wrap gap-2">
           {[
-            { id: 'overview', label: 'Availability Calendar' },
-            { id: 'book', label: 'New Homestay Booking' },
+            { id: 'overview', label: 'Availability' },
+            { id: 'book', label: 'New Booking' },
             { id: 'bookings', label: `Reservations (${bookings.length})` },
             { id: 'properties', label: `Properties & Rooms (${properties.length})` },
           ].map((t) => (
@@ -721,7 +724,7 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
                       calView === v ? 'bg-[#172438] text-[#C5A04A] shadow-xs' : 'text-[#6B6860] hover:text-[#172438]'
                     }`}
                   >
-                    {v}ly
+                    {v === 'day' ? 'daily' : `${v}ly`}
                   </button>
                 ))}
               </div>
@@ -731,14 +734,14 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
           <div className="card-brand overflow-hidden">
             {calMatrix.length === 0 ? (
               <div className="p-10 text-center text-xs text-[#6B6860]">
-                No properties or rooms configured yet. Go to <strong>Properties & Rooms</strong> or click <strong>Add Property</strong> to get started.
+                <EmptyText>No properties or rooms configured yet. Go to <strong>Properties & Rooms</strong> or click <strong>Add Property</strong> to get started.</EmptyText>
               </div>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full border-collapse text-left text-[11px]">
                   <thead>
                     <tr className="border-b border-[#C5A04A]/40 bg-[#172438] text-[#FAF8F2]">
-                      <th className="sticky left-0 z-10 min-w-[165px] border-r border-[#C5A04A]/30 bg-[#172438] px-3 py-2.5 font-semibold text-[#FAF8F2]">
+                      <th className="sticky left-0 z-10 min-w-[110px] sm:min-w-[165px] border-r border-[#C5A04A]/30 bg-[#172438] px-3 py-2.5 font-semibold text-[#FAF8F2]">
                         Property / Room
                       </th>
                       {calDates.map((d) => (
@@ -802,7 +805,7 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
       {/* TAB 2: New Homestay Booking */}
       {tab === 'book' && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-          <form onSubmit={handleConfirmHomestayBooking} className="card-brand space-y-5 p-6 lg:col-span-2">
+          <form onSubmit={handleConfirmHomestayBooking} className="card-brand space-y-5 p-4 sm:p-6 lg:col-span-2">
             <h3 className="font-display text-lg font-bold text-[#172438]">Create Homestay Reservation</h3>
 
             {bMsg && (
@@ -822,7 +825,7 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
                 <label className="mb-1 block text-xs font-medium text-[#252525]">Mobile Number *</label>
                 <input
                   required
-                  value={bForm.mobileNumber}
+                  type="tel" value={bForm.mobileNumber}
                   onChange={(e) => setBForm({ ...bForm, mobileNumber: e.target.value })}
                   onBlur={handlePhoneBlur}
                   placeholder="+91 98765 43210"
@@ -847,7 +850,7 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
 
               <div>
                 <label className="mb-1 block text-xs font-medium text-[#252525]">Alternate Number</label>
-                <input value={bForm.alternateNumber} onChange={(e) => setBForm({ ...bForm, alternateNumber: e.target.value })} className="w-full rounded-lg border border-[#D8CFBC] bg-white px-3 py-2 text-sm" />
+                <input type="tel" value={bForm.alternateNumber} onChange={(e) => setBForm({ ...bForm, alternateNumber: e.target.value })} className="w-full rounded-lg border border-[#D8CFBC] bg-white px-3 py-2 text-sm" />
               </div>
 
               <div>
@@ -979,7 +982,7 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
                       next[i].label = e.target.value;
                       setExtraCharges(next);
                     }}
-                    className="flex-1 rounded-lg border border-[#D8CFBC] bg-white px-2.5 py-1.5 text-xs"
+                    className="min-w-0 flex-1 rounded-lg border border-[#D8CFBC] bg-white px-2.5 py-1.5 text-xs"
                   />
                   <input
                     type="number"
@@ -991,10 +994,11 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
                       next[i].amount = e.target.value;
                       setExtraCharges(next);
                     }}
-                    className="w-32 rounded-lg border border-[#D8CFBC] bg-white px-2.5 py-1.5 text-xs"
+                    className="w-24 rounded-lg border sm:w-32 border-[#D8CFBC] bg-white px-2.5 py-1.5 text-xs"
                   />
                   <button
                     type="button"
+                    aria-label="Remove charge"
                     onClick={() => setExtraCharges(extraCharges.filter((_, idx) => idx !== i))}
                     className="text-[#9E3A3A] hover:text-[#7D2B2B]"
                   >
@@ -1005,28 +1009,32 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
               <div className="grid grid-cols-1 gap-2 pt-2 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-[#252525]">Discount (₹)</label>
-                  <input type="number" min="0" value={bForm.discountAmount} onChange={(e) => setBForm({ ...bForm, discountAmount: e.target.value })} className="w-full rounded-lg border border-[#D8CFBC] bg-white px-2.5 py-1.5 text-xs" />
+                  <input type="number" min="0" disabled={!user.permissions.setPrices} value={bForm.discountAmount} onChange={(e) => setBForm({ ...bForm, discountAmount: e.target.value })} className="w-full rounded-lg border border-[#D8CFBC] bg-white px-2.5 py-1.5 text-xs" />
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-[#252525]">Agreed Price Override (₹, optional)</label>
-                  <input type="number" min="0" placeholder="Leave blank to use calculated total" value={bForm.agreedPriceOverride} onChange={(e) => setBForm({ ...bForm, agreedPriceOverride: e.target.value })} className="w-full rounded-lg border border-[#D8CFBC] bg-white px-2.5 py-1.5 text-xs" />
+                  <input type="number" min="0" placeholder="Leave blank to use calculated total" disabled={!user.permissions.setPrices} value={bForm.agreedPriceOverride} onChange={(e) => setBForm({ ...bForm, agreedPriceOverride: e.target.value })} className="w-full rounded-lg border border-[#D8CFBC] bg-white px-2.5 py-1.5 text-xs" />
                 </div>
               </div>
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-[#252525]">Advance Amount (₹)</label>
-                <input type="number" min="0" value={bForm.advanceAmount} onChange={(e) => setBForm({ ...bForm, advanceAmount: e.target.value })} className="w-full rounded-lg border border-[#D8CFBC] bg-white px-3 py-2 text-sm" />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-[#252525]">Payment Method</label>
-                <select value={bForm.advancePaymentMethod} onChange={(e) => setBForm({ ...bForm, advancePaymentMethod: e.target.value as PaymentMethod })} className="w-full rounded-lg border border-[#D8CFBC] bg-white px-3 py-2 text-sm">
-                  {Object.entries(PAYMENT_METHOD_LABELS).map(([k, lbl]) => (
-                    <option key={k} value={k}>{lbl}</option>
-                  ))}
-                </select>
-              </div>
+              {user.permissions.managePayments && (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-[#252525]">Advance Amount (₹)</label>
+                  <input type="number" min="0" value={bForm.advanceAmount} onChange={(e) => setBForm({ ...bForm, advanceAmount: e.target.value })} className="w-full rounded-lg border border-[#D8CFBC] bg-white px-3 py-2 text-sm" />
+                </div>
+              )}
+              {user.permissions.managePayments && (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-[#252525]">Payment Method</label>
+                  <select value={bForm.advancePaymentMethod} onChange={(e) => setBForm({ ...bForm, advancePaymentMethod: e.target.value as PaymentMethod })} className="w-full rounded-lg border border-[#D8CFBC] bg-white px-3 py-2 text-sm">
+                    {Object.entries(PAYMENT_METHOD_LABELS).map(([k, lbl]) => (
+                      <option key={k} value={k}>{lbl}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <div>
                 <label className="mb-1 block text-xs font-medium text-[#252525]">Payment Due Date</label>
                 <input type="date" value={bForm.paymentDueDate} onChange={(e) => setBForm({ ...bForm, paymentDueDate: e.target.value })} className="w-full rounded-lg border border-[#D8CFBC] bg-white px-3 py-2 text-sm" />
@@ -1157,7 +1165,7 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
           </div>
 
           <div className="card-brand overflow-hidden">
-            <div className="overflow-x-auto">
+            <ResponsiveTable>
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-[#C5A04A]/40 bg-[#172438] text-[#FAF8F2]">
                   <tr>
@@ -1174,7 +1182,7 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
                 <tbody className="divide-y divide-[#EFE9DA]">
                   {bookings.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="px-4 py-10 text-center text-[#78746D]">No homestay reservations found.</td>
+                      <td colSpan={8} className="px-4 py-10 text-center text-[#78746D]"><EmptyText>No homestay reservations found.</EmptyText></td>
                     </tr>
                   ) : (
                     bookings.map((b) => (
@@ -1195,7 +1203,7 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
                           <div className="text-[11px] text-[#6B6860]">{b.nights} Night(s)</div>
                         </td>
                         <td className="px-4 py-3">
-                          <div className="flex flex-col items-start gap-1">
+                          <div className="flex flex-col items-end gap-1 md:items-start">
                             <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${bookingStatusBadgeClass(b.bookingStatus)}`}>
                               {formatEnumLabel(b.bookingStatus)}
                             </span>
@@ -1219,7 +1227,7 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
                   )}
                 </tbody>
               </table>
-            </div>
+            </ResponsiveTable>
           </div>
         </div>
       )}
@@ -1247,7 +1255,7 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
           {properties.length === 0 ? (
             <div className="card-brand border-dashed p-10 text-center">
               <Home className="mx-auto h-8 w-8 text-[#C5A04A]" />
-              <p className="mt-2 text-sm font-semibold text-[#172438]">No homestay properties added yet</p>
+              <p className="mt-2 text-sm font-semibold text-[#172438]"><EmptyText>No homestay properties added yet</EmptyText></p>
               <p className="mt-1 text-xs text-[#6B6860]">Click "Add Property" above to configure your first homestay property and its rooms.</p>
             </div>
           ) : (
@@ -1434,11 +1442,11 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
 
       {/* Property Create/Edit Modal */}
       {showPropModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#172438]/70 p-4 backdrop-blur-xs">
+        <ModalOverlay onClose={() => setShowPropModal(false)}>
           <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-[#C5A04A]/40 bg-white shadow-2xl">
             <div className="sticky top-0 z-10 flex items-center justify-between border-b border-[#C5A04A]/30 bg-[#172438] px-6 py-4 text-white">
               <h3 className="font-display text-base font-semibold">{editingProp ? 'Edit Homestay Property' : 'Add Homestay Property'}</h3>
-              <button onClick={() => setShowPropModal(false)} className="rounded-lg p-1 text-[#C5A04A] hover:bg-white/10"><X className="h-5 w-5" /></button>
+              <button onClick={() => setShowPropModal(false)} className="rounded-lg p-1 text-[#C5A04A] hover:bg-white/10" aria-label="Close"><X className="h-5 w-5" /></button>
             </div>
             <form onSubmit={saveProperty} className="grid gap-3 p-6 sm:grid-cols-2 text-xs">
               <div>
@@ -1447,7 +1455,7 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
               </div>
               <div>
                 <label className="mb-1 block font-medium text-[#252525]">Contact Number *</label>
-                <input required value={propForm.contactNumber} onChange={(e) => setPropForm({ ...propForm, contactNumber: e.target.value })} className="w-full rounded-lg border border-[#D8CFBC] px-3 py-2" />
+                <input required type="tel" value={propForm.contactNumber} onChange={(e) => setPropForm({ ...propForm, contactNumber: e.target.value })} className="w-full rounded-lg border border-[#D8CFBC] px-3 py-2" />
               </div>
               <div className="sm:col-span-2">
                 <label className="mb-1 block font-medium text-[#252525]">Address *</label>
@@ -1623,16 +1631,16 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
               </div>
             </form>
           </div>
-        </div>
+        </ModalOverlay>
       )}
 
       {/* Room Create/Edit Modal */}
       {showRoomModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#172438]/70 p-4 backdrop-blur-xs">
+        <ModalOverlay onClose={() => setShowRoomModal(false)}>
           <div className="w-full max-w-lg overflow-hidden rounded-2xl border border-[#C5A04A]/40 bg-white shadow-2xl">
             <div className="flex items-center justify-between border-b border-[#C5A04A]/30 bg-[#172438] px-5 py-4 text-white">
               <h3 className="font-display text-base font-semibold">{editingRoom ? 'Edit Room' : 'Add Room'}</h3>
-              <button onClick={() => setShowRoomModal(false)} className="rounded-lg p-1 text-[#C5A04A] hover:bg-white/10"><X className="h-5 w-5" /></button>
+              <button onClick={() => setShowRoomModal(false)} className="rounded-lg p-1 text-[#C5A04A] hover:bg-white/10" aria-label="Close"><X className="h-5 w-5" /></button>
             </div>
             <form onSubmit={saveRoom} className="grid gap-3 p-5 sm:grid-cols-2 text-xs">
               <div>
@@ -1682,16 +1690,16 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
               </div>
             </form>
           </div>
-        </div>
+        </ModalOverlay>
       )}
 
       {/* Custom Category Modal */}
       {showCatModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#172438]/70 p-4 backdrop-blur-xs">
+        <ModalOverlay onClose={() => setShowCatModal(false)}>
           <div className="w-full max-w-md overflow-hidden rounded-2xl border border-[#C5A04A]/40 bg-white shadow-2xl">
             <div className="flex items-center justify-between border-b border-[#C5A04A]/30 bg-[#172438] px-5 py-4 text-white">
               <h3 className="font-display text-base font-semibold">Add Custom Room Category</h3>
-              <button onClick={() => setShowCatModal(false)} className="rounded-lg p-1 text-[#C5A04A] hover:bg-white/10"><X className="h-5 w-5" /></button>
+              <button onClick={() => setShowCatModal(false)} className="rounded-lg p-1 text-[#C5A04A] hover:bg-white/10" aria-label="Close"><X className="h-5 w-5" /></button>
             </div>
             <form onSubmit={addCustomCategory} className="space-y-3 p-5 text-xs">
               <div>
@@ -1712,16 +1720,16 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
               </div>
             </form>
           </div>
-        </div>
+        </ModalOverlay>
       )}
 
       {/* Block Property / Room Modal */}
       {showBlockModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#172438]/70 p-4 backdrop-blur-xs">
+        <ModalOverlay onClose={() => setShowBlockModal(false)}>
           <div className="w-full max-w-md overflow-hidden rounded-2xl border border-[#C5A04A]/40 bg-white shadow-2xl">
             <div className="flex items-center justify-between border-b border-[#C5A04A]/30 bg-[#172438] px-5 py-4 text-white">
               <h3 className="font-display text-base font-semibold">Block Homestay Dates</h3>
-              <button onClick={() => setShowBlockModal(false)} className="rounded-lg p-1 text-[#C5A04A] hover:bg-white/10"><X className="h-5 w-5" /></button>
+              <button onClick={() => setShowBlockModal(false)} className="rounded-lg p-1 text-[#C5A04A] hover:bg-white/10" aria-label="Close"><X className="h-5 w-5" /></button>
             </div>
             <form onSubmit={saveBlockDates} className="space-y-3 p-5 text-xs">
               <div>
@@ -1769,7 +1777,7 @@ export const HomestayManagementPage: React.FC<{ user: AuthUser }> = ({ user }) =
               </div>
             </form>
           </div>
-        </div>
+        </ModalOverlay>
       )}
 
       {detailBookingId && (

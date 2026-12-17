@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Download, FileSpreadsheet, FileText } from 'lucide-react';
-import { AuthUser, ReportType } from '@shared/types';
+import { FileSpreadsheet, FileText } from 'lucide-react';
+import { AuthUser, REPORT_EXTRA_PERMISSION, ReportType } from '@shared/types';
 import { apiFetch, downloadFileFromApi } from '../lib/api';
 import { addDaysLocalYmd, formatINR, todayLocalYmd } from '../lib/format';
+import { ResponsiveTable } from '../components/ResponsiveTable';
 
 interface ReportPayload {
   reportType: ReportType;
@@ -42,6 +43,11 @@ export const ReportsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [venues, setVenues] = useState<Array<{ id: string; name: string }>>([]);
   const [report, setReport] = useState<ReportPayload | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const catalog = REPORT_CATALOG.filter((r) => {
+    const extra = REPORT_EXTRA_PERMISSION[r.id];
+    return !extra || user.permissions[extra];
+  });
 
   useEffect(() => {
     Promise.all([
@@ -71,7 +77,9 @@ export const ReportsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   }
 
   async function loadReport() {
+    if (!startDate || !endDate) return;
     setLoading(true);
+    setError('');
     try {
       const q = new URLSearchParams({ startDate, endDate });
       if (propertyId) q.set('propertyId', propertyId);
@@ -80,6 +88,9 @@ export const ReportsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         `/api/analytics/reports/${selectedReport}?${q.toString()}`
       );
       setReport(res.report);
+    } catch (err) {
+      setReport(null);
+      setError(err instanceof Error ? err.message : 'Failed to load the report');
     } finally {
       setLoading(false);
     }
@@ -102,15 +113,27 @@ export const ReportsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-4">
       {/* Left: 14 Reports Selector */}
-      <div className="card-brand space-y-4 p-4">
-        <h3 className="font-display text-base font-bold text-[#172438]">Report Catalog (14)</h3>
+      <label className="card-brand block p-4 text-xs font-semibold text-[#172438] lg:hidden">
+        <span className="mb-1.5 block">Report</span>
+        <select
+          value={selectedReport}
+          onChange={(e) => applyReportDatePreset(e.target.value as ReportType)}
+          className="w-full rounded-lg border px-3 py-2"
+        >
+          {catalog.map((r) => (
+            <option key={r.id} value={r.id}>{r.label}</option>
+          ))}
+        </select>
+      </label>
+      <div className="card-brand hidden space-y-4 p-4 lg:block">
+        <h3 className="font-display text-base font-bold text-[#172438]">Report Catalog ({catalog.length})</h3>
         {(['Bookings', 'Utilisation & Rooms', 'Financial'] as const).map((group) => (
           <div key={group}>
             <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-[#967730]">
               {group}
             </div>
             <div className="space-y-1">
-              {REPORT_CATALOG.filter((r) => r.group === group).map((r) => (
+              {catalog.filter((r) => r.group === group).map((r) => (
                 <button
                   key={r.id}
                   onClick={() => applyReportDatePreset(r.id)}
@@ -167,6 +190,10 @@ export const ReportsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           )}
         </div>
 
+        {error && (
+          <div className="rounded-xl border border-[#E8C1C1] bg-[#FBECEC] px-4 py-3 text-xs font-medium text-[#9E3A3A]">{error}</div>
+        )}
+
         {report && (
           <div className="card-brand space-y-4 p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -188,7 +215,7 @@ export const ReportsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               </div>
             )}
 
-            <div className="overflow-x-auto rounded-xl border border-[#E5DEC9]">
+            <ResponsiveTable className="rounded-xl border border-[#E5DEC9]">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-[#C5A04A]/40 bg-[#172438] text-[#FAF8F2]">
                   <tr>
@@ -227,7 +254,7 @@ export const ReportsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   )}
                 </tbody>
               </table>
-            </div>
+            </ResponsiveTable>
           </div>
         )}
       </div>

@@ -13,7 +13,8 @@ import {
   X,
 } from 'lucide-react';
 import { AuthUser, EVENT_TYPES, PAYMENT_METHOD_LABELS, PaymentMethod } from '@shared/types';
-import { apiFetch } from '../lib/api';
+import { useDebounced } from '../lib/hooks';
+import { apiFetch, DOCUMENT_TYPES, saveBooking, uploadFiles } from '../lib/api';
 import {
   bookingStatusBadgeClass,
   formatDateDisplay,
@@ -23,6 +24,10 @@ import {
   todayLocalYmd,
 } from '../lib/format';
 import { VenueBookingDetail, VenueBookingDetailModal } from '../components/BookingModals';
+import { EmptyText } from '../components/EmptyText';
+import { ModalOverlay } from '../components/ModalOverlay';
+import { ResponsiveTable } from '../components/ResponsiveTable';
+import { showError } from '../components/Toaster';
 
 interface Venue {
   id: string;
@@ -60,6 +65,7 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [availability, setAvailability] = useState<VenueAvailability | null>(null);
   const [bookings, setBookings] = useState<VenueBookingDetail[]>([]);
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebounced(search);
   const [statusFilter, setStatusFilter] = useState('');
   const [slotFilter, setSlotFilter] = useState('');
 
@@ -139,7 +145,7 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   async function loadBookings() {
     const q = new URLSearchParams();
-    if (search) q.set('search', search);
+    if (debouncedSearch) q.set('search', debouncedSearch);
     if (statusFilter) q.set('status', statusFilter);
     if (slotFilter) q.set('slot', slotFilter);
     const res = await apiFetch<{ bookings: VenueBookingDetail[] }>(`/api/venues/bookings?${q.toString()}`);
@@ -158,7 +164,7 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   useEffect(() => {
     loadBookings();
-  }, [search, statusFilter, slotFilter]);
+  }, [debouncedSearch, statusFilter, slotFilter]);
 
   useEffect(() => {
     const venue = venues.find((v) => v.id === selectedVenueId);
@@ -215,9 +221,7 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       const bookingType = tab === 'full_day' ? 'FULL_DAY' : 'HALF_DAY';
       const slot = tab === 'full_day' ? 'FULL_DAY' : selectedSlot;
 
-      const created = await apiFetch<{ booking: VenueBookingDetail }>('/api/venues/bookings', {
-        method: 'POST',
-        body: JSON.stringify({
+      const created = await saveBooking<{ booking: VenueBookingDetail }>('/api/venues/bookings', 'POST', {
           venueId: selectedVenueId,
           customerName: form.customerName,
           primaryPhone: form.primaryPhone,
@@ -237,21 +241,19 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           paymentDueDate: form.paymentDueDate || null,
           specialInstructions: form.specialInstructions || null,
           internalNotes: form.internalNotes || null,
-        }),
       });
 
-      if (pendingFiles.length > 0) {
-        const fd = new FormData();
-        pendingFiles.forEach((f) => fd.append('files', f));
-        await apiFetch(`/api/venues/bookings/${created.booking.id}/documents`, {
-          method: 'POST',
-          body: fd,
-        });
+      let uploadError = '';
+      try {
+        await uploadFiles(`/api/venues/bookings/${created.booking.id}/documents`, 'files', pendingFiles);
+      } catch (err) {
+        // The booking itself is saved; only the documents need another try.
+        uploadError = ` Documents were not all uploaded (${err instanceof Error ? err.message : 'upload failed'}). Add them from the booking.`;
       }
 
       setFormMsg({
         type: 'ok',
-        text: `Booking ${created.booking.bookingCode} confirmed for ${formatDateDisplay(eventDate)} (${formatEnumLabel(slot)}).`,
+        text: `Booking ${created.booking.bookingCode} confirmed for ${formatDateDisplay(eventDate)} (${formatEnumLabel(slot)}).${uploadError}`,
       });
       setForm((f) => ({
         ...f,
@@ -303,7 +305,7 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       await loadVenues();
       setSelectedVenueId(res.venue.id);
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : 'Failed to save venue');
+      showError(err, 'Failed to save venue');
     }
   }
 
@@ -325,7 +327,7 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       setBlockForm({ startDate: todayLocalYmd(), endDate: todayLocalYmd(), slot: 'FULL_DAY', reason: '' });
       await loadAvailability(selectedVenueId, eventDate);
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : 'Failed to block venue dates');
+      showError(err, 'Failed to block venue dates');
     }
   }
 
@@ -340,7 +342,7 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     <div className="space-y-6">
       {/* Top Venue Header & Action Controls */}
       <div className="card-brand flex flex-wrap items-center justify-between gap-3 p-4">
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex w-full flex-wrap items-center gap-3 sm:w-auto">
           <div className="flex items-center gap-2 text-sm font-semibold text-[#172438]">
             <Building2 className="h-4 w-4 text-[#C5A04A]" />
             <span>Active Venue:</span>
@@ -348,7 +350,7 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           <select
             value={selectedVenueId}
             onChange={(e) => setSelectedVenueId(e.target.value)}
-            className="rounded-lg border border-[#D8CFBC] bg-[#FAF8F2] px-3 py-1.5 text-sm font-medium text-[#172438]"
+            className="w-full rounded-lg border border-[#D8CFBC] bg-[#FAF8F2] px-3 py-1.5 text-sm font-medium sm:w-auto text-[#172438]"
           >
             {venues.map((v) => (
               <option key={v.id} value={v.id}>
@@ -407,7 +409,7 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       </div>
 
       {/* Three Booking Tabs: 1. Half Day, 2. Full Day, 3. Booking Management */}
-      <div className="flex flex-wrap gap-2 border-b border-[#E5DEC9] pb-3">
+      <div className="tab-row flex flex-wrap gap-2 border-b border-[#E5DEC9] pb-3">
         <button
           onClick={() => {
             setTab('half_day');
@@ -419,7 +421,7 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               : 'bg-white text-[#252525] border border-[#E5DEC9] hover:bg-[#FAF8F2]'
           }`}
         >
-          1. Half Day (Morning / Evening Slots)
+          1. Half Day
         </button>
         <button
           onClick={() => {
@@ -432,7 +434,7 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               : 'bg-white text-[#252525] border border-[#E5DEC9] hover:bg-[#FAF8F2]'
           }`}
         >
-          2. Full Day Booking
+          2. Full Day
         </button>
         <button
           onClick={() => {
@@ -445,7 +447,7 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               : 'bg-white text-[#252525] border border-[#E5DEC9] hover:bg-[#FAF8F2]'
           }`}
         >
-          3. Booking Management ({bookings.length})
+          3. Bookings ({bookings.length})
         </button>
       </div>
 
@@ -610,7 +612,7 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   <label className="mb-1 block text-xs font-medium text-[#252525]">Primary Contact Number *</label>
                   <input
                     required
-                    value={form.primaryPhone}
+                    type="tel" value={form.primaryPhone}
                     onChange={(e) => setForm({ ...form, primaryPhone: e.target.value })}
                     onBlur={handlePhoneBlur}
                     placeholder="+91 98765 43210"
@@ -637,7 +639,7 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 <div>
                   <label className="mb-1 block text-xs font-medium text-[#252525]">Alternate Contact Number</label>
                   <input
-                    value={form.alternatePhone}
+                    type="tel" value={form.alternatePhone}
                     onChange={(e) => setForm({ ...form, alternatePhone: e.target.value })}
                     className="w-full rounded-lg border border-[#D8CFBC] bg-white px-3 py-2 text-sm"
                   />
@@ -705,46 +707,53 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     required
                     min={0}
                     step="0.01"
+                    readOnly={!user.permissions.setPrices}
                     value={form.agreedAmount}
                     onChange={(e) => setForm({ ...form, agreedAmount: e.target.value })}
                     className="w-full rounded-lg border border-[#D8CFBC] bg-white px-3 py-2 text-sm"
                   />
                 </div>
 
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-[#252525]">Advance Payment (₹)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    step="0.01"
-                    value={form.advanceAmount}
-                    onChange={(e) => setForm({ ...form, advanceAmount: e.target.value })}
-                    className="w-full rounded-lg border border-[#D8CFBC] bg-white px-3 py-2 text-sm"
-                  />
-                </div>
+                {user.permissions.managePayments && (
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-[#252525]">Advance Payment (₹)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      value={form.advanceAmount}
+                      onChange={(e) => setForm({ ...form, advanceAmount: e.target.value })}
+                      className="w-full rounded-lg border border-[#D8CFBC] bg-white px-3 py-2 text-sm"
+                    />
+                  </div>
+                )}
 
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-[#252525]">Advance Payment Method</label>
-                  <select
-                    value={form.advancePaymentMethod}
-                    onChange={(e) => setForm({ ...form, advancePaymentMethod: e.target.value as PaymentMethod })}
-                    className="w-full rounded-lg border border-[#D8CFBC] bg-white px-3 py-2 text-sm"
-                  >
-                    {Object.entries(PAYMENT_METHOD_LABELS).map(([k, lbl]) => (
-                      <option key={k} value={k}>{lbl}</option>
-                    ))}
-                  </select>
-                </div>
+                {user.permissions.managePayments && (
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-[#252525]">Advance Payment Method</label>
+                    <select
+                      value={form.advancePaymentMethod}
+                      onChange={(e) => setForm({ ...form, advancePaymentMethod: e.target.value as PaymentMethod })}
+                      className="w-full rounded-lg border border-[#D8CFBC] bg-white px-3 py-2 text-sm"
+                    >
+                      {Object.entries(PAYMENT_METHOD_LABELS).map(([k, lbl]) => (
+                        <option key={k} value={k}>{lbl}</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
 
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-[#252525]">Advance Transaction Ref</label>
-                  <input
-                    value={form.advanceTransactionRef}
-                    onChange={(e) => setForm({ ...form, advanceTransactionRef: e.target.value })}
-                    placeholder="Optional UTR / Ref"
-                    className="w-full rounded-lg border border-[#D8CFBC] bg-white px-3 py-2 text-sm"
-                  />
-                </div>
+                {user.permissions.managePayments && (
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-[#252525]">Advance Transaction Ref</label>
+                    <input
+                      value={form.advanceTransactionRef}
+                      onChange={(e) => setForm({ ...form, advanceTransactionRef: e.target.value })}
+                      placeholder="Optional UTR / Ref"
+                      className="w-full rounded-lg border border-[#D8CFBC] bg-white px-3 py-2 text-sm"
+                    />
+                  </div>
+                )}
 
                 <div>
                   <label className="mb-1 block text-xs font-medium text-[#252525]">Payment Due Date</label>
@@ -786,13 +795,14 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     <input
                       type="file"
                       multiple
-                      className="hidden"
+                      accept={DOCUMENT_TYPES}
+                      className="sr-only"
                       onChange={(e) => setPendingFiles(Array.from(e.target.files || []))}
                     />
                   </label>
                 </div>
 
-                <div className="sm:col-span-2 flex items-center justify-between border-t border-[#E5DEC9] pt-4">
+                <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-3 border-t border-[#E5DEC9] pt-4">
                   <div className="text-xs text-[#6B6860] tabular-nums">
                     Balance after advance:{' '}
                     <strong className="text-[#172438]">
@@ -854,7 +864,7 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           </div>
 
           <div className="card-brand overflow-hidden">
-            <div className="overflow-x-auto">
+            <ResponsiveTable>
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-[#C5A04A]/40 bg-[#172438] text-[#FAF8F2]">
                   <tr>
@@ -872,7 +882,7 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   {bookings.length === 0 ? (
                     <tr>
                       <td colSpan={8} className="px-4 py-10 text-center text-[#78746D]">
-                        No venue bookings found.
+                        <EmptyText>No venue bookings found.</EmptyText>
                       </td>
                     </tr>
                   ) : (
@@ -893,7 +903,7 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                           </div>
                         </td>
                         <td className="px-4 py-3">
-                          <div className="flex flex-col gap-1 items-start">
+                          <div className="flex flex-col items-end gap-1 md:items-start">
                             <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${bookingStatusBadgeClass(b.bookingStatus)}`}>
                               {formatEnumLabel(b.bookingStatus)}
                             </span>
@@ -917,7 +927,7 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   )}
                 </tbody>
               </table>
-            </div>
+            </ResponsiveTable>
           </div>
         </div>
       )}
@@ -937,11 +947,11 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
       {/* Add Venue Modal */}
       {showVenueModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#172438]/70 p-4 backdrop-blur-xs">
+        <ModalOverlay onClose={() => setShowVenueModal(false)}>
           <div className="w-full max-w-md overflow-hidden rounded-2xl border border-[#C5A04A]/40 bg-white shadow-2xl">
             <div className="flex items-center justify-between border-b border-[#C5A04A]/30 bg-[#172438] px-5 py-4 text-white">
               <h3 className="font-display text-base font-semibold">{editingVenueId ? 'Edit Venue Details' : 'Add New Venue'}</h3>
-              <button onClick={() => setShowVenueModal(false)} className="rounded-lg p-1 text-[#C5A04A] hover:bg-white/10">
+              <button onClick={() => setShowVenueModal(false)} className="rounded-lg p-1 text-[#C5A04A] hover:bg-white/10" aria-label="Close">
                 <X className="h-5 w-5" />
               </button>
             </div>
@@ -986,16 +996,16 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               </div>
             </form>
           </div>
-        </div>
+        </ModalOverlay>
       )}
 
       {/* Block Dates Modal */}
       {showBlockModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#172438]/70 p-4 backdrop-blur-xs">
+        <ModalOverlay onClose={() => setShowBlockModal(false)}>
           <div className="w-full max-w-md overflow-hidden rounded-2xl border border-[#C5A04A]/40 bg-white shadow-2xl">
             <div className="flex items-center justify-between border-b border-[#C5A04A]/30 bg-[#172438] px-5 py-4 text-white">
               <h3 className="font-display text-base font-semibold">Block Venue Dates</h3>
-              <button onClick={() => setShowBlockModal(false)} className="rounded-lg p-1 text-[#C5A04A] hover:bg-white/10">
+              <button onClick={() => setShowBlockModal(false)} className="rounded-lg p-1 text-[#C5A04A] hover:bg-white/10" aria-label="Close">
                 <X className="h-5 w-5" />
               </button>
             </div>
@@ -1028,7 +1038,7 @@ export const VenueManagementPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               </div>
             </form>
           </div>
-        </div>
+        </ModalOverlay>
       )}
     </div>
   );
