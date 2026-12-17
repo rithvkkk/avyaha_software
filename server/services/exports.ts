@@ -2,13 +2,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import PDFDocument from 'pdfkit';
 import ExcelJS from 'exceljs';
-import { DatabaseSync } from 'node:sqlite';
 import { PAYMENT_METHOD_LABELS, PaymentMethod, SystemSettings } from '../../shared/types.js';
-import { formatInr } from '../utils/dates.js';
-import { computeBookingFinancials, getPaymentTotalsForBooking } from './finance.js';
+import { Db } from '../db/connection.js';
+import { maskEmail, maskPhone } from '../utils/crypto.js';
+import { formatInr, formatTimestamp } from '../utils/dates.js';
+import { HttpError } from '../utils/http.js';
+import { bookingFinancials, gstBreakdown } from './finance.js';
+import { withNames } from './lookups.js';
 import { ReportPayload } from './reports.js';
 import { getSystemSettings } from './settings.js';
-import { HttpError } from './payments.js';
+import { BookingCategory, bookingStore } from './payments.js';
 
 const BRAND = {
   gold: '#C5A04A',
@@ -25,31 +28,21 @@ const BRAND = {
   crimson: '#9E3A3A',
 };
 
-const UNICODE_FONT_CANDIDATES = [
-  '/System/Library/Fonts/Supplemental/Arial Unicode.ttf',
-  '/Library/Fonts/Arial Unicode.ttf',
-  '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
-  '/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf',
-];
+// Fonts and logo ship with the app (see "includeFiles" in vercel.json) so PDFs look the same everywhere.
+const ASSETS = path.resolve(process.cwd(), 'server', 'assets');
 
-function resolvePdfFont(): { regular: string; bold: string; hasRupeeGlyph: boolean } {
-  for (const candidate of UNICODE_FONT_CANDIDATES) {
-    if (fs.existsSync(candidate)) {
-      return { regular: candidate, bold: candidate, hasRupeeGlyph: true };
-    }
-  }
+type PdfFont = { regular: string; bold: string; hasRupeeGlyph: boolean };
+
+function resolvePdfFont(): PdfFont {
+  const regular = path.join(ASSETS, 'fonts', 'DejaVuSans.ttf');
+  const bold = path.join(ASSETS, 'fonts', 'DejaVuSans-Bold.ttf');
+  if (fs.existsSync(regular) && fs.existsSync(bold)) return { regular, bold, hasRupeeGlyph: true };
   return { regular: 'Helvetica', bold: 'Helvetica-Bold', hasRupeeGlyph: false };
 }
 
 function resolveBrandLogoPath(): string | null {
-  const candidates = [
-    path.resolve(process.cwd(), 'server', 'assets', 'avyaha-logo.png'),
-    path.resolve(process.cwd(), 'public', 'brand', 'avyaha-logo.png'),
-  ];
-  for (const p of candidates) {
-    if (fs.existsSync(p)) return p;
-  }
-  return null;
+  const logo = path.join(ASSETS, 'avyaha-logo.png');
+  return fs.existsSync(logo) ? logo : null;
 }
 
 function pdfCurrency(amount: number, hasRupeeGlyph: boolean): string {
@@ -68,7 +61,7 @@ function sanitizePdfText(text: string, hasRupeeGlyph: boolean): string {
 function drawAvyahaHeader(
   doc: PDFKit.PDFDocument,
   settings: SystemSettings,
-  font: { regular: string; bold: string; hasRupeeGlyph: boolean },
+  font: PdfFont,
   opts: {
     margin: number;
     docTitle: string;
@@ -146,7 +139,7 @@ function drawAvyahaHeader(
 function drawAvyahaFooterAllPages(
   doc: PDFKit.PDFDocument,
   settings: SystemSettings,
-  font: { regular: string; bold: string; hasRupeeGlyph: boolean },
+  font: PdfFont,
   margin: number
 ) {
   const pages = doc.bufferedPageRange();
@@ -179,95 +172,60 @@ function drawAvyahaFooterAllPages(
   }
 }
 
-export async function generatePaymentReceiptPdfBuffer(
-  db: DatabaseSync,
-  paymentId: string
-): Promise<{ buffer: Buffer; filename: string }> {
-  const payment = db
-    .prepare('SELECT * FROM payments WHERE id = ?')
-    .get(paymentId) as
-    | {
-        id: string;
-        receipt_number: string;
-        booking_category: 'VENUE' | 'HOMESTAY';
-        venue_booking_id: string | null;
-        homestay_booking_id: string | null;
-        booking_code: string;
-        customer_id: string;
-        customer_name: string;
-        entry_type: 'PAYMENT' | 'REFUND';
-        payment_date: string;
-        amount: number;
-        payment_method: PaymentMethod;
-        transaction_ref: string | null;
-        notes: string | null;
-        created_at: string;
-      }
-    | undefined;
-
-  if (!payment) {
-    throw new HttpError(404, 'Payment record not found');
+/** Loads a booking for printing, hiding contact details from staff who may not see them. */
+async function loadBookingForPdf(db: Db, category: BookingCategory, bookingId: string, canViewContact: boolean) {
+  const found = await bookingStore(db, category).get(bookingId);
+  if (!found) throw new HttpError(404, 'Booking not found');
+  const [booking] = await withNames(db, [found]);
+  if (!canViewContact) {
+    for (const key of ['primary_phone', 'mobile_number']) if (booking[key]) booking[key] = maskPhone(booking[key]);
+    booking.email = maskEmail(booking.email);
+    booking.address = null;
   }
+  return { booking, fin: bookingFinancials(booking), settings: await getSystemSettings(db), font: resolvePdfFont() };
+}
 
-  const bookingId =
-    payment.booking_category === 'VENUE' ? payment.venue_booking_id! : payment.homestay_booking_id!;
-  let agreedAmount = 0;
-  let bookingStatus = 'CONFIRMED';
-  let cancellationFee = 0;
-  let customerPhone = '';
-  let customerEmail = '';
-  let customerAddress = '';
-  let assetLabel = '';
-
-  if (payment.booking_category === 'VENUE') {
-    const vb = db
-      .prepare(
-        `SELECT vb.*, v.name as venue_name
-         FROM venue_bookings vb
-         JOIN venues v ON v.id = vb.venue_id
-         WHERE vb.id = ?`
-      )
-      .get(bookingId) as Record<string, unknown> | undefined;
-    if (vb) {
-      agreedAmount = Number(vb.agreed_amount);
-      bookingStatus = String(vb.booking_status);
-      cancellationFee = Number(vb.cancellation_fee || 0);
-      customerPhone = String(vb.primary_phone || '');
-      customerEmail = String(vb.email || '');
-      customerAddress = String(vb.address || '');
-      assetLabel = `${vb.venue_name} (${vb.event_name} on ${vb.event_date})`;
-    }
-  } else {
-    const hb = db
-      .prepare(
-        `SELECT hb.*, p.name as property_name
-         FROM homestay_bookings hb
-         JOIN properties p ON p.id = hb.property_id
-         WHERE hb.id = ?`
-      )
-      .get(bookingId) as Record<string, unknown> | undefined;
-    if (hb) {
-      agreedAmount = Number(hb.agreed_price);
-      bookingStatus = String(hb.booking_status);
-      cancellationFee = Number(hb.cancellation_fee || 0);
-      customerPhone = String(hb.mobile_number || '');
-      customerEmail = String(hb.email || '');
-      customerAddress = String(hb.address || '');
-      assetLabel = `${hb.property_name} (${hb.check_in_date} to ${hb.check_out_date}, ${hb.nights} nights)`;
-    }
-  }
-
-  const totals = getPaymentTotalsForBooking(db, payment.booking_category, bookingId);
-  const fin = computeBookingFinancials({
-    agreedAmount,
-    bookingStatus,
-    cancellationFee,
-    totalPaid: totals.totalPaid,
-    totalRefunded: totals.totalRefunded,
+/** Prints the GST split of a tax-inclusive total. Returns the next free y position. */
+function drawGstBreakdown(
+  doc: PDFKit.PDFDocument,
+  font: PdfFont,
+  ratePct: number,
+  total: number,
+  box: { x: number; y: number; width: number }
+): number {
+  if (!(ratePct > 0)) return box.y;
+  const gst = gstBreakdown(total, ratePct);
+  const lines: Array<[string, number]> = [
+    ['Taxable value', gst.taxable],
+    [`CGST @ ${ratePct / 2}%`, gst.cgst],
+    [`SGST @ ${ratePct / 2}%`, gst.sgst],
+  ];
+  doc.fillColor(BRAND.antiqueGold).font(font.bold).fontSize(8.5).text('GST BREAKDOWN (INCLUDED IN TOTAL)', box.x, box.y);
+  lines.forEach(([label, amount], i) => {
+    const y = box.y + 18 + i * 16;
+    doc.fillColor(BRAND.mutedText).font(font.regular).fontSize(9).text(label, box.x, y);
+    doc.fillColor(BRAND.charcoal).text(pdfCurrency(amount, font.hasRupeeGlyph), box.x, y, { width: box.width, align: 'right' });
   });
+  return box.y + 18 + lines.length * 16;
+}
 
-  const settings = getSystemSettings(db);
-  const font = resolvePdfFont();
+export async function generatePaymentReceiptPdfBuffer(
+  db: Db,
+  paymentId: string,
+  canViewContact: boolean
+): Promise<{ buffer: Buffer; filename: string }> {
+  const payment = await db.payments.get(paymentId);
+  if (!payment) throw new HttpError(404, 'Payment record not found');
+
+  const category = payment.booking_category as BookingCategory;
+  const { booking, fin, settings, font } = await loadBookingForPdf(db, category, payment.booking_id, canViewContact);
+  const customerPhone = String(booking.primary_phone || booking.mobile_number || '');
+  const customerEmail = String(booking.email || '');
+  const customerAddress = String(booking.address || '');
+  const assetLabel =
+    category === 'VENUE'
+      ? `${booking.venue_name} (${booking.event_name} on ${booking.event_date})`
+      : `${booking.property_name} (${booking.check_in_date} to ${booking.check_out_date}, ${booking.nights} nights)`;
 
   return new Promise((resolve, reject) => {
     const margin = 42;
@@ -287,10 +245,10 @@ export async function generatePaymentReceiptPdfBuffer(
 
     let y = drawAvyahaHeader(doc, settings, font, {
       margin,
-      docTitle: isRefund ? 'REFUND VOUCHER' : 'PAYMENT RECEIPT',
+      docTitle: `${payment.is_voided ? 'VOID — ' : ''}${isRefund ? 'REFUND VOUCHER' : 'PAYMENT RECEIPT'}`,
       docCodeLabel: `Receipt #: ${payment.receipt_number}`,
       docDateLabel: `Date: ${payment.payment_date}`,
-      badgeTone: isRefund ? 'crimson' : 'gold',
+      badgeTone: isRefund || payment.is_voided ? 'crimson' : 'gold',
     });
 
     // Customer & Booking Info Cards
@@ -331,7 +289,7 @@ export async function generatePaymentReceiptPdfBuffer(
       y + 14,
       { width: 215 }
     );
-    doc.text(PAYMENT_METHOD_LABELS[payment.payment_method] || payment.payment_method, margin + 236, y + 14);
+    doc.text(PAYMENT_METHOD_LABELS[payment.payment_method as PaymentMethod] || payment.payment_method, margin + 236, y + 14);
     doc.text(payment.transaction_ref || 'N/A', margin + 318, y + 14, { width: 85 });
     doc
       .fillColor(isRefund ? BRAND.crimson : BRAND.emerald)
@@ -380,35 +338,12 @@ export async function generatePaymentReceiptPdfBuffer(
 }
 
 export async function generateVenueConfirmationPdfBuffer(
-  db: DatabaseSync,
-  bookingId: string
+  db: Db,
+  bookingId: string,
+  canViewContact: boolean
 ): Promise<{ buffer: Buffer; filename: string }> {
-  const vb = db
-    .prepare(
-      `SELECT vb.*, v.name as venue_name, v.address as venue_address
-       FROM venue_bookings vb
-       JOIN venues v ON v.id = vb.venue_id
-       WHERE vb.id = ?`
-    )
-    .get(bookingId) as Record<string, unknown> | undefined;
-
-  if (!vb) throw new HttpError(404, 'Venue booking not found');
-
-  const totals = getPaymentTotalsForBooking(db, 'VENUE', bookingId);
-  const fin = computeBookingFinancials({
-    agreedAmount: Number(vb.agreed_amount),
-    bookingStatus: String(vb.booking_status),
-    cancellationFee: Number(vb.cancellation_fee || 0),
-    totalPaid: totals.totalPaid,
-    totalRefunded: totals.totalRefunded,
-  });
-
-  const payments = db
-    .prepare('SELECT * FROM payments WHERE booking_category = ? AND venue_booking_id = ? AND is_voided = 0 ORDER BY payment_date ASC')
-    .all('VENUE', bookingId) as Array<Record<string, unknown>>;
-
-  const settings = getSystemSettings(db);
-  const font = resolvePdfFont();
+  const { booking: vb, fin, settings, font } = await loadBookingForPdf(db, 'VENUE', bookingId, canViewContact);
+  const payments = await db.payments.many({ booking_id: bookingId, is_voided: false }, { sort: { payment_date: 1 } });
 
   return new Promise((resolve, reject) => {
     const margin = 42;
@@ -426,7 +361,7 @@ export async function generateVenueConfirmationPdfBuffer(
     const pageWidth = doc.page.width - margin * 2;
     let y = drawAvyahaHeader(doc, settings, font, {
       margin,
-      docTitle: 'BOOKING CONFIRMATION & INVOICE',
+      docTitle: vb.gst_rate > 0 ? 'CONFIRMATION & INVOICE' : 'BOOKING CONFIRMATION',
       docCodeLabel: `Booking #: ${vb.booking_code}`,
       docDateLabel: `Event Date: ${vb.event_date}  •  Status: ${vb.booking_status}`,
       badgeTone: vb.booking_status === 'CANCELLED' ? 'crimson' : 'gold',
@@ -454,7 +389,7 @@ export async function generateVenueConfirmationPdfBuffer(
 
     // Charges Summary Table
     y += 134;
-    doc.fillColor(BRAND.antiqueGold).font(font.bold).fontSize(9).text('INVOICE SUMMARY', margin, y);
+    doc.fillColor(BRAND.antiqueGold).font(font.bold).fontSize(9).text('BOOKING SUMMARY', margin, y);
     y += 16;
 
     doc.rect(margin, y, pageWidth, 24).fill(BRAND.navy);
@@ -516,6 +451,7 @@ export async function generateVenueConfirmationPdfBuffer(
       y += 22;
     }
 
+    drawGstBreakdown(doc, font, Number(vb.gst_rate), fin.effectiveRevenue, { x: margin, y: y + 10, width: pageWidth / 2 - 24 });
     // Balance Summary Box
     doc.roundedRect(margin + pageWidth / 2, y, pageWidth / 2, 108, 6).fill(BRAND.beige).stroke(BRAND.gold);
     const sx = margin + pageWidth / 2 + 16;
@@ -536,43 +472,17 @@ export async function generateVenueConfirmationPdfBuffer(
 }
 
 export async function generateHomestayConfirmationPdfBuffer(
-  db: DatabaseSync,
-  bookingId: string
+  db: Db,
+  bookingId: string,
+  canViewContact: boolean
 ): Promise<{ buffer: Buffer; filename: string }> {
-  const hb = db
-    .prepare(
-      `SELECT hb.*, p.name as property_name, p.address as property_address, p.check_in_time, p.check_out_time
-       FROM homestay_bookings hb
-       JOIN properties p ON p.id = hb.property_id
-       WHERE hb.id = ?`
-    )
-    .get(bookingId) as Record<string, unknown> | undefined;
-
-  if (!hb) throw new HttpError(404, 'Homestay booking not found');
-
-  const rooms = db
-    .prepare('SELECT * FROM homestay_booking_rooms WHERE homestay_booking_id = ? ORDER BY room_number ASC')
-    .all(bookingId) as Array<Record<string, unknown>>;
-
-  const totals = getPaymentTotalsForBooking(db, 'HOMESTAY', bookingId);
-  const fin = computeBookingFinancials({
-    agreedAmount: Number(hb.agreed_price),
-    bookingStatus: String(hb.booking_status),
-    cancellationFee: Number(hb.cancellation_fee || 0),
-    totalPaid: totals.totalPaid,
-    totalRefunded: totals.totalRefunded,
-  });
-
-  const extraCharges = (() => {
-    try {
-      return JSON.parse(String(hb.extra_charges_json || '[]')) as Array<{ label: string; amount: number }>;
-    } catch {
-      return [];
-    }
-  })();
-
-  const settings = getSystemSettings(db);
-  const font = resolvePdfFont();
+  const { booking: hb, fin, settings, font } = await loadBookingForPdf(db, 'HOMESTAY', bookingId, canViewContact);
+  const property = await db.properties.get(hb.property_id);
+  hb.property_address = property?.address;
+  hb.check_in_time = property?.check_in_time;
+  hb.check_out_time = property?.check_out_time;
+  const rooms = hb.rooms as Array<Record<string, unknown>>;
+  const extraCharges = (hb.extra_charges ?? []) as Array<{ label: string; amount: number }>;
 
   return new Promise((resolve, reject) => {
     const margin = 42;
@@ -590,7 +500,7 @@ export async function generateHomestayConfirmationPdfBuffer(
     const pageWidth = doc.page.width - margin * 2;
     let y = drawAvyahaHeader(doc, settings, font, {
       margin,
-      docTitle: 'HOMESTAY CONFIRMATION & INVOICE',
+      docTitle: hb.gst_rate > 0 ? 'CONFIRMATION & INVOICE' : 'HOMESTAY CONFIRMATION',
       docCodeLabel: `Reservation #: ${hb.booking_code}`,
       docDateLabel: `Stay: ${hb.check_in_date} → ${hb.check_out_date} (${hb.nights}N)  •  ${hb.booking_status}`,
       badgeTone: hb.booking_status === 'CANCELLED' ? 'crimson' : hb.booking_status === 'CHECKED_IN' ? 'green' : 'gold',
@@ -664,6 +574,7 @@ export async function generateHomestayConfirmationPdfBuffer(
     }
 
     y += 20;
+    drawGstBreakdown(doc, font, Number(hb.gst_rate), fin.effectiveRevenue, { x: margin, y: y + 10, width: pageWidth / 2 - 24 });
     doc.roundedRect(margin + pageWidth / 2, y, pageWidth / 2, 108, 6).fill(BRAND.beige).stroke(BRAND.gold);
     const sx = margin + pageWidth / 2 + 16;
     const vx = margin + pageWidth - 16;
@@ -710,7 +621,7 @@ export async function generateReportPdfBuffer(
         margin,
         docTitle: report.title.toUpperCase(),
         docCodeLabel: report.subtitle,
-        docDateLabel: `Generated: ${report.generatedAt.slice(0, 19).replace('T', ' ')}`,
+        docDateLabel: `Generated: ${formatTimestamp(report.generatedAt)}`,
         badgeTone: 'gold',
       });
 
@@ -844,7 +755,7 @@ export async function generateReportExcelBuffer(
   // Champagne Gold Subtitle Row
   sheet.mergeCells(2, 1, 2, colSpan);
   const subCell = sheet.getCell(2, 1);
-  subCell.value = `${report.subtitle} | Generated: ${report.generatedAt.slice(0, 19).replace('T', ' ')}`;
+  subCell.value = `${report.subtitle} | Generated: ${formatTimestamp(report.generatedAt)}`;
   subCell.font = { size: 10, bold: true, color: { argb: 'FF252525' } };
   subCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEDE6D8' } };
   sheet.getRow(2).height = 20;

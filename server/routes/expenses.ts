@@ -1,60 +1,71 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import { getDb, runInTransaction } from '../db/connection.js';
+import { dateRange, Db, getDb, Row, runInTransaction, searchFilter, where } from '../db/connection.js';
 import { authenticateSession, requirePermission } from '../middleware/auth.js';
-import { logActivity } from '../services/audit.js';
-import { roundMoney } from '../services/finance.js';
+import { actorOf, logActivity } from '../services/audit.js';
+import { roundMoney, sumMoney } from '../services/finance.js';
+import { withNames } from '../services/lookups.js';
 import { nextSequenceCode } from '../services/sequence.js';
 import { getSystemSettings } from '../services/settings.js';
-import { isValidYmd, nowIso, todayYmd } from '../utils/dates.js';
+import { nowIso, todayYmd } from '../utils/dates.js';
+import { HttpError, money, optionalText, param, parseBody, paymentMethod, q, qDate, ymd } from '../utils/http.js';
 
 export const expensesRouter = Router();
 expensesRouter.use(authenticateSession);
 
-expensesRouter.get('/', requirePermission('viewExpenses'), (req, res) => {
-  const db = getDb();
-  const category = req.query.category ? String(req.query.category) : '';
-  const scope = req.query.scope ? String(req.query.scope) : '';
-  const propertyId = req.query.propertyId ? String(req.query.propertyId) : '';
-  const startDate = req.query.startDate ? String(req.query.startDate) : '';
-  const endDate = req.query.endDate ? String(req.query.endDate) : '';
-  const search = req.query.search ? String(req.query.search).trim() : '';
+const rupees = (n: number) => `₹${n.toLocaleString('en-IN')}`;
 
-  const rows = db
-    .prepare(
-      `SELECT e.*, p.name as property_name, v.name as venue_name,
-              vb.booking_code as venue_booking_code, hb.booking_code as homestay_booking_code,
-              u.name as created_by_name
-       FROM expenses e
-       LEFT JOIN properties p ON p.id = e.property_id
-       LEFT JOIN venues v ON v.id = e.venue_id
-       LEFT JOIN venue_bookings vb ON vb.id = e.venue_booking_id
-       LEFT JOIN homestay_bookings hb ON hb.id = e.homestay_booking_id
-       LEFT JOIN users u ON u.id = e.created_by
-       WHERE (? = '' OR e.category = ?)
-         AND (? = '' OR e.scope = ?)
-         AND (? = '' OR e.property_id = ?)
-         AND (? = '' OR e.expense_date >= ?)
-         AND (? = '' OR e.expense_date <= ?)
-         AND (? = '' OR e.expense_code LIKE ? OR e.title LIKE ? OR COALESCE(e.vendor_name,'') LIKE ? OR COALESCE(vb.booking_code,'') LIKE ? OR COALESCE(hb.booking_code,'') LIKE ?)
-       ORDER BY e.expense_date DESC, e.created_at DESC`
-    )
-    .all(
-      category, category,
-      scope, scope,
-      propertyId, propertyId,
-      startDate, startDate,
-      endDate, endDate,
-      search, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`
-    ) as Array<Record<string, unknown>>;
+/** Adds the booking codes that the expense list shows next to each entry. */
+async function withLinks(db: Db, rows: Row[]): Promise<Row[]> {
+  const codes = async (store: Db['venue_bookings'], field: string) => {
+    const ids = rows.map((r) => r[field]).filter(Boolean);
+    const found = ids.length ? await store.many({ _id: { $in: ids } }, { project: { booking_code: 1 } }) : [];
+    return new Map(found.map((b) => [b.id, b.booking_code]));
+  };
+  const [venue, homestay, named] = await Promise.all([
+    codes(db.venue_bookings, 'venue_booking_id'),
+    codes(db.homestay_bookings, 'homestay_booking_id'),
+    withNames(db, rows),
+  ]);
+  return named.map((r) => ({
+    ...r,
+    venue_booking_code: venue.get(r.venue_booking_id) ?? null,
+    homestay_booking_code: homestay.get(r.homestay_booking_id) ?? null,
+  }));
+}
 
-  const totalAmount = roundMoney(rows.reduce((sum, r) => sum + Number(r.amount || 0), 0));
-  res.json({ expenses: rows, totalAmount });
+expensesRouter.get('/', requirePermission('viewExpenses'), async (req, res) => {
+  const db = await getDb();
+  const search = q(req, 'search');
+  const bookingIds = async (store: Db['venue_bookings']) =>
+    search ? (await store.many(searchFilter(search, ['booking_code']), { project: { booking_code: 1 } })).map((b) => b.id) : [];
+  const text = searchFilter(search, ['expense_code', 'title', 'vendor_name']);
+  const rows = await db.expenses.many(
+    {
+      ...where({
+        category: q(req, 'category'),
+        scope: q(req, 'scope'),
+        property_id: q(req, 'propertyId'),
+        expense_date: dateRange(qDate(req, 'startDate'), qDate(req, 'endDate')),
+      }),
+      ...(search
+        ? {
+            $or: [
+              ...text.$or,
+              { venue_booking_id: { $in: await bookingIds(db.venue_bookings) } },
+              { homestay_booking_id: { $in: await bookingIds(db.homestay_bookings) } },
+            ],
+          }
+        : {}),
+    },
+    { sort: { expense_date: -1, created_at: -1 } }
+  );
+  res.json({ expenses: await withLinks(db, rows), totalAmount: sumMoney(rows, (r) => r.amount) });
 });
 
-const expenseSchema = z.object({
-  expenseDate: z.string().refine(isValidYmd, 'Invalid expense date').default(todayYmd()),
+const expenseFields = z.object({
+  expenseDate: ymd('expense date'),
   category: z.enum([
     'STAFF',
     'CLEANING',
@@ -68,159 +79,146 @@ const expenseSchema = z.object({
     'PROPERTY_OPERATIONS',
     'OTHER',
   ]),
-  title: z.string().min(2),
-  amount: z.coerce.number().positive('Expense amount must be greater than zero'),
+  title: z.string().trim().min(2).max(300),
+  amount: money.positive('Expense amount must be greater than zero'),
   scope: z.enum(['VENUE_BOOKING', 'HOMESTAY_BOOKING', 'PROPERTY', 'VENUE', 'GENERAL']),
-  venueId: z.string().optional().nullable(),
-  venueBookingId: z.string().optional().nullable(),
-  propertyId: z.string().optional().nullable(),
-  homestayBookingId: z.string().optional().nullable(),
-  paymentMethod: z.enum(['CASH', 'UPI', 'BANK_TRANSFER', 'CARD', 'OTHER']).default('CASH'),
-  vendorName: z.string().optional().nullable(),
-  referenceNo: z.string().optional().nullable(),
-  notes: z.string().optional().nullable(),
+  venueId: optionalText,
+  venueBookingId: optionalText,
+  propertyId: optionalText,
+  homestayBookingId: optionalText,
+  paymentMethod,
+  vendorName: optionalText,
+  referenceNo: optionalText,
+  notes: optionalText,
+});
+const createExpenseSchema = expenseFields.extend({
+  expenseDate: ymd('expense date').optional(),
+  paymentMethod: paymentMethod.default('CASH'),
 });
 
-expensesRouter.post('/', requirePermission('manageExpenses'), (req, res) => {
-  const parsed = expenseSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid expense payload' });
-    return;
+type Links = Pick<z.infer<typeof expenseFields>, 'scope' | 'venueId' | 'venueBookingId' | 'propertyId' | 'homestayBookingId'>;
+
+/** Keeps only the link that belongs to the chosen scope and checks that it exists. */
+async function resolveLinks(db: Db, d: Links) {
+  const links = {
+    venue_id: null as string | null,
+    venue_booking_id: null as string | null,
+    property_id: null as string | null,
+    homestay_booking_id: null as string | null,
+  };
+  const find = async (store: Db['venues'], id: string | null | undefined, label: string) => {
+    const row = await store.get(id);
+    if (!row) throw new HttpError(400, `Select the ${label} this expense belongs to`);
+    return row;
+  };
+  if (d.scope === 'VENUE') links.venue_id = (await find(db.venues, d.venueId, 'venue')).id;
+  if (d.scope === 'PROPERTY') links.property_id = (await find(db.properties, d.propertyId, 'property')).id;
+  if (d.scope === 'VENUE_BOOKING') {
+    const booking = await find(db.venue_bookings, d.venueBookingId, 'venue booking');
+    links.venue_booking_id = booking.id;
+    links.venue_id = booking.venue_id;
   }
-  const d = parsed.data;
-  const db = getDb();
-  const actor = { id: req.user!.id, name: req.user!.name, role: req.user!.role };
+  if (d.scope === 'HOMESTAY_BOOKING') {
+    const booking = await find(db.homestay_bookings, d.homestayBookingId, 'homestay booking');
+    links.homestay_booking_id = booking.id;
+    links.property_id = booking.property_id;
+  }
+  return links;
+}
 
-  const expenseId = runInTransaction(db, (tx) => {
-    const settings = getSystemSettings(tx);
-    const code = nextSequenceCode(tx, settings.bookingPrefixes.expense || 'EXP', d.expenseDate, 3);
-    const id = crypto.randomUUID();
+expensesRouter.post('/', requirePermission('manageExpenses'), async (req, res) => {
+  const d = parseBody(createExpenseSchema, req.body);
+  const db = await getDb();
+  const actor = actorOf(req);
+  const expense = await runInTransaction(db, async (tx) => {
+    const settings = await getSystemSettings(tx);
+    const expenseDate = d.expenseDate ?? todayYmd();
     const now = nowIso();
-
-    let resolvedVenueId = d.venueId || null;
-    let resolvedPropertyId = d.propertyId || null;
-    if (d.scope === 'VENUE_BOOKING' && d.venueBookingId) {
-      const vb = tx.prepare('SELECT venue_id FROM venue_bookings WHERE id = ?').get(d.venueBookingId) as
-        | { venue_id: string }
-        | undefined;
-      if (vb) resolvedVenueId = vb.venue_id;
-    }
-    if (d.scope === 'HOMESTAY_BOOKING' && d.homestayBookingId) {
-      const hb = tx.prepare('SELECT property_id FROM homestay_bookings WHERE id = ?').get(d.homestayBookingId) as
-        | { property_id: string }
-        | undefined;
-      if (hb) resolvedPropertyId = hb.property_id;
-    }
-
-    tx.prepare(
-      `INSERT INTO expenses (
-         id, expense_code, expense_date, category, title, amount, scope,
-         venue_id, venue_booking_id, property_id, homestay_booking_id,
-         payment_method, vendor_name, reference_no, notes, created_by, updated_by, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      id,
-      code,
-      d.expenseDate,
-      d.category,
-      d.title.trim(),
-      roundMoney(d.amount),
-      d.scope,
-      d.scope === 'VENUE' || d.scope === 'VENUE_BOOKING' ? resolvedVenueId : null,
-      d.scope === 'VENUE_BOOKING' ? (d.venueBookingId || null) : null,
-      d.scope === 'PROPERTY' || d.scope === 'HOMESTAY_BOOKING' ? resolvedPropertyId : null,
-      d.scope === 'HOMESTAY_BOOKING' ? (d.homestayBookingId || null) : null,
-      d.paymentMethod,
-      d.vendorName?.trim() || null,
-      d.referenceNo?.trim() || null,
-      d.notes?.trim() || null,
-      actor.id,
-      actor.id,
-      now,
-      now
-    );
-
-    logActivity(
+    const row = {
+      id: crypto.randomUUID(),
+      expense_code: await nextSequenceCode(tx, settings.bookingPrefixes.expense, expenseDate),
+      expense_date: expenseDate,
+      category: d.category,
+      title: d.title,
+      amount: roundMoney(d.amount),
+      scope: d.scope,
+      ...(await resolveLinks(tx, d)),
+      payment_method: d.paymentMethod,
+      vendor_name: d.vendorName || null,
+      reference_no: d.referenceNo || null,
+      notes: d.notes || null,
+      created_by: actor.id,
+      updated_by: actor.id,
+      created_at: now,
+      updated_at: now,
+    };
+    await tx.expenses.insert(row);
+    await logActivity(
       tx,
       actor,
       'CREATE',
       'EXPENSE',
-      id,
-      code,
-      `Recorded expense ${code} "${d.title.trim()}" for ₹${roundMoney(d.amount).toLocaleString('en-IN')}`
+      row.id,
+      row.expense_code,
+      `Recorded expense ${row.expense_code} "${row.title}" for ${rupees(row.amount)}`
     );
-    return id;
+    return row;
   });
-
-  const created = db.prepare('SELECT * FROM expenses WHERE id = ?').get(expenseId);
-  res.status(201).json({ expense: created });
+  res.status(201).json({ expense });
 });
 
-expensesRouter.put('/:id', requirePermission('manageExpenses'), (req, res) => {
-  const parsed = expenseSchema.partial().safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid expense update' });
-    return;
-  }
-  const db = getDb();
-  const existing = db.prepare('SELECT * FROM expenses WHERE id = ?').get(req.params.id) as
-    | Record<string, string | number | null>
-    | undefined;
-  if (!existing) {
-    res.status(404).json({ error: 'Expense not found' });
-    return;
-  }
-  const d = parsed.data;
-  const nextScope = d.scope ?? String(existing.scope);
+expensesRouter.put('/:id', requirePermission('manageExpenses'), async (req, res) => {
+  const d = parseBody(expenseFields.partial(), req.body);
+  const db = await getDb();
+  const existing = await db.expenses.get(param(req, 'id'));
+  if (!existing) throw new HttpError(404, 'Expense not found');
 
-  db.prepare(
-    `UPDATE expenses SET
-       expense_date = ?, category = ?, title = ?, amount = ?, scope = ?,
-       venue_id = ?, venue_booking_id = ?, property_id = ?, homestay_booking_id = ?,
-       payment_method = ?, vendor_name = ?, reference_no = ?, notes = ?,
-       updated_by = ?, updated_at = ?
-     WHERE id = ?`
-  ).run(
-    d.expenseDate ?? existing.expense_date,
-    d.category ?? existing.category,
-    d.title?.trim() ?? existing.title,
-    d.amount !== undefined ? roundMoney(d.amount) : existing.amount,
-    nextScope,
-    nextScope === 'VENUE' || nextScope === 'VENUE_BOOKING' ? (d.venueId !== undefined ? d.venueId : existing.venue_id) : null,
-    nextScope === 'VENUE_BOOKING' ? (d.venueBookingId !== undefined ? d.venueBookingId : existing.venue_booking_id) : null,
-    nextScope === 'PROPERTY' || nextScope === 'HOMESTAY_BOOKING' ? (d.propertyId !== undefined ? d.propertyId : existing.property_id) : null,
-    nextScope === 'HOMESTAY_BOOKING' ? (d.homestayBookingId !== undefined ? d.homestayBookingId : existing.homestay_booking_id) : null,
-    d.paymentMethod ?? existing.payment_method,
-    d.vendorName !== undefined ? (d.vendorName?.trim() || null) : existing.vendor_name,
-    d.referenceNo !== undefined ? (d.referenceNo?.trim() || null) : existing.reference_no,
-    d.notes !== undefined ? (d.notes?.trim() || null) : existing.notes,
-    req.user!.id,
-    nowIso(),
-    req.params.id
-  );
-
-  const updated = db.prepare('SELECT * FROM expenses WHERE id = ?').get(req.params.id);
-  res.json({ expense: updated });
-});
-
-expensesRouter.delete('/:id', requirePermission('manageExpenses'), (req, res) => {
-  const db = getDb();
-  const existing = db.prepare('SELECT id, expense_code, title FROM expenses WHERE id = ?').get(req.params.id) as
-    | { id: string; expense_code: string; title: string }
-    | undefined;
-  if (!existing) {
-    res.status(404).json({ error: 'Expense not found' });
-    return;
-  }
-  db.prepare('DELETE FROM expenses WHERE id = ?').run(req.params.id);
-  logActivity(
+  const updated = {
+    expense_date: d.expenseDate ?? existing.expense_date,
+    category: d.category ?? existing.category,
+    title: d.title ?? existing.title,
+    amount: d.amount !== undefined ? roundMoney(d.amount) : existing.amount,
+    scope: d.scope ?? existing.scope,
+    ...(await resolveLinks(db, {
+      scope: d.scope ?? existing.scope,
+      venueId: d.venueId ?? existing.venue_id,
+      venueBookingId: d.venueBookingId ?? existing.venue_booking_id,
+      propertyId: d.propertyId ?? existing.property_id,
+      homestayBookingId: d.homestayBookingId ?? existing.homestay_booking_id,
+    })),
+    payment_method: d.paymentMethod ?? existing.payment_method,
+    vendor_name: d.vendorName !== undefined ? d.vendorName || null : existing.vendor_name,
+    reference_no: d.referenceNo !== undefined ? d.referenceNo || null : existing.reference_no,
+    notes: d.notes !== undefined ? d.notes || null : existing.notes,
+    updated_by: req.user!.id,
+    updated_at: nowIso(),
+  };
+  await db.expenses.patch(existing.id, updated);
+  await logActivity(
     db,
-    { id: req.user!.id, name: req.user!.name, role: req.user!.role },
+    actorOf(req),
+    'UPDATE',
+    'EXPENSE',
+    existing.id,
+    existing.expense_code,
+    `Updated expense ${existing.expense_code} "${updated.title}" (${rupees(existing.amount)} → ${rupees(updated.amount)})`
+  );
+  res.json({ expense: { ...existing, ...updated } });
+});
+
+expensesRouter.delete('/:id', requirePermission('manageExpenses'), async (req, res) => {
+  const db = await getDb();
+  const existing = await db.expenses.get(param(req, 'id'));
+  if (!existing) throw new HttpError(404, 'Expense not found');
+  await db.expenses.remove({ _id: existing.id });
+  await logActivity(
+    db,
+    actorOf(req),
     'DELETE',
     'EXPENSE',
     existing.id,
     existing.expense_code,
-    `Deleted expense ${existing.expense_code} "${existing.title}"`
+    `Deleted expense ${existing.expense_code} "${existing.title}" (${rupees(existing.amount)})`
   );
   res.json({ ok: true });
 });

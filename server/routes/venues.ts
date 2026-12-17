@@ -1,964 +1,540 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import { PaymentMethod, VenueBookingStatus, VenueBookingType, VenueSlot } from '../../shared/types.js';
-import { getDb, runInTransaction } from '../db/connection.js';
+import { SystemSettings, VenueSlot } from '../../shared/types.js';
+import { dateRange, getDb, Row, runInTransaction, searchFilter, where } from '../db/connection.js';
 import { authenticateSession, requirePermission } from '../middleware/auth.js';
-import { logActivity } from '../services/audit.js';
+import { actorOf, logActivity } from '../services/audit.js';
+import { assertNotPast, presentDocument, presentVenueBooking, venueBookingDetail } from '../services/bookings.js';
 import { upsertCustomerByMobile } from '../services/customers.js';
-import { computeBookingFinancials, getPaymentTotalsForBooking, roundMoney } from '../services/finance.js';
 import { generateVenueConfirmationPdfBuffer } from '../services/exports.js';
-import { HttpError, recordPaymentInTx } from '../services/payments.js';
+import { bookingFinancials, noShowCharge, roundMoney } from '../services/finance.js';
+import { withNames } from '../services/lookups.js';
+import { recordPaymentInTx } from '../services/payments.js';
 import { nextSequenceCode } from '../services/sequence.js';
 import { getSystemSettings } from '../services/settings.js';
-import { getVenueDateAvailability, syncVenueSlotLocks } from '../services/venueAvailability.js';
-import { maskEmail, maskPhone } from '../utils/crypto.js';
-import { isValidYmd, nowIso, todayYmd } from '../utils/dates.js';
-import { createMulterUploader, safeDeleteUploadedFile } from '../utils/uploads.js';
+import { assertVenueSlotFree, getVenueDateAvailability } from '../services/venueAvailability.js';
+import { isMasked } from '../utils/crypto.js';
+import { nowIso, todayYmd } from '../utils/dates.js';
+import {
+  HttpError,
+  isDuplicateKey,
+  money,
+  optionalDate,
+  optionalEmail,
+  optionalText,
+  param,
+  parseBody,
+  paymentMethod,
+  q,
+  qDate,
+  sendPdf,
+  ymd,
+} from '../utils/http.js';
+import { deleteFile, storeFiles, uploader } from '../utils/uploads.js';
 
 export const venuesRouter = Router();
 venuesRouter.use(authenticateSession);
 
-const venueDocUpload = createMulterUploader('venue-docs');
+const canViewBookings = requirePermission('viewCalendar', 'manageVenueBookings');
+const canManageBookings = requirePermission('manageVenueBookings');
+const canManageVenues = requirePermission('manageProperties', 'manageSettings');
 
-function enrichVenueBooking(db: ReturnType<typeof getDb>, row: Record<string, unknown>, canViewContact: boolean) {
-  const totals = getPaymentTotalsForBooking(db, 'VENUE', String(row.id));
-  const fin = computeBookingFinancials({
-    agreedAmount: Number(row.agreed_amount),
-    bookingStatus: String(row.booking_status),
-    cancellationFee: Number(row.cancellation_fee || 0),
-    totalPaid: totals.totalPaid,
-    totalRefunded: totals.totalRefunded,
-  });
+// ---------------------------------------------------------------------------
+// Venues
+// ---------------------------------------------------------------------------
 
-  const documents = db
-    .prepare('SELECT * FROM venue_booking_documents WHERE venue_booking_id = ? ORDER BY created_at DESC')
-    .all(String(row.id)) as Array<{
-    id: string;
-    original_name: string;
-    stored_name: string;
-    mime_type: string;
-    size_bytes: number;
-    created_at: string;
-  }>;
+venuesRouter.get('/', async (_req, res) => {
+  const db = await getDb();
+  res.json({ venues: await db.venues.many({}, { sort: { is_active: -1, name: 1 } }) });
+});
 
-  const payments = db
-    .prepare('SELECT * FROM payments WHERE booking_category = ? AND venue_booking_id = ? AND is_voided = 0 ORDER BY payment_date DESC, created_at DESC')
-    .all('VENUE', String(row.id));
+const venueFields = z.object({
+  name: z.string().trim().min(2).max(200),
+  code: z.string().trim().toUpperCase().min(2).max(8),
+  address: optionalText,
+  capacity: z.coerce.number().int().min(1).max(100_000),
+  description: optionalText,
+  morningBasePrice: money,
+  eveningBasePrice: money,
+  fullDayBasePrice: money,
+  isActive: z.boolean(),
+});
+// Defaults are only for new venues: an update must leave missing fields untouched.
+const createVenueSchema = venueFields.partial().required({ name: true });
 
-  return {
-    id: String(row.id),
-    bookingCode: String(row.booking_code),
-    venueId: String(row.venue_id),
-    venueName: String(row.venue_name || ''),
-    customerId: String(row.customer_id),
-    customerName: String(row.customer_name),
-    primaryPhone: canViewContact ? String(row.primary_phone) : maskPhone(String(row.primary_phone)),
-    alternatePhone: canViewContact
-      ? (row.alternate_phone ? String(row.alternate_phone) : null)
-      : maskPhone(row.alternate_phone ? String(row.alternate_phone) : null),
-    email: canViewContact
-      ? (row.email ? String(row.email) : null)
-      : maskEmail(row.email ? String(row.email) : null),
-    address: canViewContact ? (row.address ? String(row.address) : null) : (row.address ? 'Protected' : null),
-    eventName: String(row.event_name),
-    eventType: String(row.event_type),
-    eventDate: String(row.event_date),
-    bookingType: String(row.booking_type) as VenueBookingType,
-    slot: String(row.slot) as VenueSlot,
-    startTime: String(row.start_time),
-    endTime: String(row.end_time),
-    guestCount: Number(row.guest_count),
-    agreedAmount: fin.agreedAmount,
-    effectiveRevenue: fin.effectiveRevenue,
-    totalPaid: fin.totalPaid,
-    totalRefunded: fin.totalRefunded,
-    netPaid: fin.netPaid,
-    balanceDue: fin.balanceDue,
-    refundableAmount: fin.refundableAmount,
-    paymentStatus: fin.paymentStatus,
-    paymentDueDate: row.payment_due_date ? String(row.payment_due_date) : null,
-    specialInstructions: row.special_instructions ? String(row.special_instructions) : null,
-    internalNotes: row.internal_notes ? String(row.internal_notes) : null,
-    bookingStatus: String(row.booking_status) as VenueBookingStatus,
-    cancellationFee: Number(row.cancellation_fee || 0),
-    cancellationReason: row.cancellation_reason ? String(row.cancellation_reason) : null,
-    cancelledAt: row.cancelled_at ? String(row.cancelled_at) : null,
-    createdByName: row.created_by_name ? String(row.created_by_name) : null,
-    updatedByName: row.updated_by_name ? String(row.updated_by_name) : null,
-    cancelledByName: row.cancelled_by_name ? String(row.cancelled_by_name) : null,
-    createdAt: String(row.created_at),
-    updatedAt: String(row.updated_at),
-    documents: documents.map((d) => ({
-      id: d.id,
-      originalName: d.original_name,
-      url: `/uploads/venue-docs/${d.stored_name}`,
-      mimeType: d.mime_type,
-      sizeBytes: d.size_bytes,
-      createdAt: d.created_at,
-    })),
-    payments,
+function venueColumns(d: Partial<z.infer<typeof venueFields>>): Row {
+  const columns: Row = {
+    name: d.name,
+    code: d.code,
+    address: d.address === undefined ? undefined : d.address || null,
+    capacity: d.capacity,
+    description: d.description === undefined ? undefined : d.description || null,
+    morning_base_price: d.morningBasePrice,
+    evening_base_price: d.eveningBasePrice,
+    full_day_base_price: d.fullDayBasePrice,
+    is_active: d.isActive === undefined ? undefined : Number(d.isActive),
   };
+  return Object.fromEntries(Object.entries(columns).filter(([, v]) => v !== undefined));
 }
 
-// List Venues
-venuesRouter.get('/', (_req, res) => {
-  const db = getDb();
-  const venues = db.prepare('SELECT * FROM venues ORDER BY is_active DESC, name ASC').all();
-  res.json({ venues });
-});
-
-const venueSchema = z.object({
-  name: z.string().min(2),
-  code: z.string().min(2).max(8).default('VEN'),
-  address: z.string().optional().nullable(),
-  capacity: z.coerce.number().int().min(1).default(500),
-  description: z.string().optional().nullable(),
-  morningBasePrice: z.coerce.number().min(0).default(0),
-  eveningBasePrice: z.coerce.number().min(0).default(0),
-  fullDayBasePrice: z.coerce.number().min(0).default(0),
-  isActive: z.boolean().default(true),
-});
-
-venuesRouter.post('/', requirePermission('manageProperties', 'manageSettings'), (req, res) => {
-  const parsed = venueSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid venue payload' });
-    return;
-  }
-
-  const db = getDb();
-  const now = nowIso();
-  const id = crypto.randomUUID();
-  const data = parsed.data;
-
+async function rejectDuplicateVenue<T>(work: Promise<T>): Promise<T> {
   try {
-    db.prepare(
-      `INSERT INTO venues (id, name, code, address, capacity, description, morning_base_price, evening_base_price, full_day_base_price, is_active, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      id,
-      data.name.trim(),
-      data.code.trim().toUpperCase(),
-      data.address?.trim() || null,
-      data.capacity,
-      data.description?.trim() || null,
-      data.morningBasePrice,
-      data.eveningBasePrice,
-      data.fullDayBasePrice,
-      data.isActive ? 1 : 0,
-      now,
-      now
-    );
-
-    logActivity(
-      db,
-      { id: req.user!.id, name: req.user!.name, role: req.user!.role },
-      'CREATE',
-      'VENUE',
-      id,
-      data.code.toUpperCase(),
-      `Created venue "${data.name.trim()}"`
-    );
-
-    const venue = db.prepare('SELECT * FROM venues WHERE id = ?').get(id);
-    res.status(201).json({ venue });
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('UNIQUE')) {
-      res.status(409).json({ error: 'A venue with this name already exists' });
-      return;
-    }
+    return await work;
+  } catch (err) {
+    if (isDuplicateKey(err)) throw new HttpError(409, 'A venue with this name already exists');
     throw err;
   }
+}
+
+venuesRouter.post('/', canManageVenues, async (req, res) => {
+  const d = parseBody(createVenueSchema, req.body);
+  const db = await getDb();
+  const now = nowIso();
+  const venue: Row = {
+    id: crypto.randomUUID(),
+    code: 'VEN',
+    address: null,
+    capacity: 500,
+    description: null,
+    morning_base_price: 0,
+    evening_base_price: 0,
+    full_day_base_price: 0,
+    is_active: 1,
+    ...venueColumns(d),
+    created_at: now,
+    updated_at: now,
+  };
+  await rejectDuplicateVenue(db.venues.insert(venue));
+  await logActivity(db, actorOf(req), 'CREATE', 'VENUE', venue.id, venue.code, `Created venue "${venue.name}"`);
+  res.status(201).json({ venue });
 });
 
-venuesRouter.put('/:id', requirePermission('manageProperties', 'manageSettings'), (req, res) => {
-  const parsed = venueSchema.partial().safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid venue update' });
-    return;
-  }
-
-  const db = getDb();
-  const existing = db.prepare('SELECT * FROM venues WHERE id = ?').get(req.params.id) as Record<string, string | number | null> | undefined;
-  if (!existing) {
-    res.status(404).json({ error: 'Venue not found' });
-    return;
-  }
-
-  const d = parsed.data;
-  db.prepare(
-    `UPDATE venues SET
-       name = ?, code = ?, address = ?, capacity = ?, description = ?,
-       morning_base_price = ?, evening_base_price = ?, full_day_base_price = ?,
-       is_active = ?, updated_at = ?
-     WHERE id = ?`
-  ).run(
-    d.name?.trim() ?? existing.name,
-    d.code?.trim().toUpperCase() ?? existing.code,
-    d.address !== undefined ? (d.address?.trim() || null) : existing.address,
-    d.capacity ?? existing.capacity,
-    d.description !== undefined ? (d.description?.trim() || null) : existing.description,
-    d.morningBasePrice ?? existing.morning_base_price,
-    d.eveningBasePrice ?? existing.evening_base_price,
-    d.fullDayBasePrice ?? existing.full_day_base_price,
-    d.isActive !== undefined ? (d.isActive ? 1 : 0) : existing.is_active,
-    nowIso(),
-    req.params.id
-  );
-
-  logActivity(
-    db,
-    { id: req.user!.id, name: req.user!.name, role: req.user!.role },
-    'UPDATE',
-    'VENUE',
-    req.params.id,
-    String(d.code ?? existing.code),
-    `Updated venue "${d.name ?? existing.name}"`
-  );
-
-  const venue = db.prepare('SELECT * FROM venues WHERE id = ?').get(req.params.id);
+venuesRouter.put('/:id', canManageVenues, async (req, res) => {
+  const d = parseBody(venueFields.partial(), req.body);
+  const db = await getDb();
+  const id = param(req, 'id');
+  const existing = await db.venues.get(id);
+  if (!existing) throw new HttpError(404, 'Venue not found');
+  await rejectDuplicateVenue(db.venues.patch(id, { ...venueColumns(d), updated_at: nowIso() }));
+  const venue = (await db.venues.get(id))!;
+  await logActivity(db, actorOf(req), 'UPDATE', 'VENUE', id, venue.code, `Updated venue "${venue.name}"`);
   res.json({ venue });
 });
 
-// Check Availability for Date
-venuesRouter.get('/:id/availability', (req, res) => {
-  const date = String(req.query.date || todayYmd());
-  const excludeBookingId = req.query.excludeBookingId ? String(req.query.excludeBookingId) : undefined;
-  if (!isValidYmd(date)) {
-    res.status(400).json({ error: 'Valid date (YYYY-MM-DD) is required' });
-    return;
-  }
-  const db = getDb();
-  const venue = db.prepare('SELECT * FROM venues WHERE id = ?').get(req.params.id);
-  if (!venue) {
-    res.status(404).json({ error: 'Venue not found' });
-    return;
-  }
-  const availability = getVenueDateAvailability(db, req.params.id, date, excludeBookingId);
+venuesRouter.get('/:id/availability', async (req, res) => {
+  const db = await getDb();
+  const venue = await db.venues.get(param(req, 'id'));
+  if (!venue) throw new HttpError(404, 'Venue not found');
+  const date = qDate(req, 'date') || todayYmd();
+  const availability = await getVenueDateAvailability(db, venue.id, date, q(req, 'excludeBookingId') || undefined);
   res.json({ availability, venue });
 });
 
-// List Venue Bookings
-venuesRouter.get('/bookings', (req, res) => {
-  const db = getDb();
-  const venueId = req.query.venueId ? String(req.query.venueId) : '';
-  const slot = req.query.slot ? String(req.query.slot) : '';
-  const bookingType = req.query.bookingType ? String(req.query.bookingType) : '';
-  const status = req.query.status ? String(req.query.status) : '';
-  const startDate = req.query.startDate ? String(req.query.startDate) : '';
-  const endDate = req.query.endDate ? String(req.query.endDate) : '';
-  const search = req.query.search ? String(req.query.search).trim() : '';
+// ---------------------------------------------------------------------------
+// Bookings
+// ---------------------------------------------------------------------------
 
-  const rows = db
-    .prepare(
-      `SELECT vb.*, v.name as venue_name,
-              cu.name as created_by_name, uu.name as updated_by_name, xau.name as cancelled_by_name
-       FROM venue_bookings vb
-       JOIN venues v ON v.id = vb.venue_id
-       LEFT JOIN users cu ON cu.id = vb.created_by
-       LEFT JOIN users uu ON uu.id = vb.updated_by
-       LEFT JOIN users xau ON xau.id = vb.cancelled_by
-       WHERE (? = '' OR vb.venue_id = ?)
-         AND (? = '' OR vb.slot = ?)
-         AND (? = '' OR vb.booking_type = ?)
-         AND (? = '' OR vb.booking_status = ?)
-         AND (? = '' OR vb.event_date >= ?)
-         AND (? = '' OR vb.event_date <= ?)
-         AND (? = '' OR vb.booking_code LIKE ? OR vb.customer_name LIKE ? OR vb.primary_phone LIKE ? OR vb.event_name LIKE ? OR vb.event_type LIKE ? OR v.name LIKE ?)
-       ORDER BY vb.event_date DESC, vb.created_at DESC`
-    )
-    .all(
-      venueId, venueId,
-      slot, slot,
-      bookingType, bookingType,
-      status, status,
-      startDate, startDate,
-      endDate, endDate,
-      search, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`
-    ) as Array<Record<string, unknown>>;
-
-  const canViewContact = req.user!.permissions.viewCustomerContact;
-  res.json({
-    bookings: rows.map((r) => enrichVenueBooking(db, r, canViewContact)),
-  });
+venuesRouter.get('/bookings', canViewBookings, async (req, res) => {
+  const db = await getDb();
+  const p = req.user!.permissions;
+  const fields = ['booking_code', 'customer_name', 'event_name', 'event_type'];
+  if (p.viewCustomerContact) fields.push('primary_phone');
+  const rows = await db.venue_bookings.many(
+    {
+      ...where({
+        venue_id: q(req, 'venueId'),
+        slot: q(req, 'slot'),
+        booking_type: q(req, 'bookingType'),
+        booking_status: q(req, 'status'),
+        event_date: dateRange(qDate(req, 'startDate'), qDate(req, 'endDate')),
+      }),
+      ...searchFilter(q(req, 'search'), fields),
+    },
+    { sort: { event_date: -1, created_at: -1 }, limit: 1000 }
+  );
+  res.json({ bookings: (await withNames(db, rows)).map((b) => presentVenueBooking(b, p)) });
 });
 
-venuesRouter.get('/bookings/:id', (req, res) => {
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT vb.*, v.name as venue_name,
-              cu.name as created_by_name, uu.name as updated_by_name, xau.name as cancelled_by_name
-       FROM venue_bookings vb
-       JOIN venues v ON v.id = vb.venue_id
-       LEFT JOIN users cu ON cu.id = vb.created_by
-       LEFT JOIN users uu ON uu.id = vb.updated_by
-       LEFT JOIN users xau ON xau.id = vb.cancelled_by
-       WHERE vb.id = ?`
-    )
-    .get(req.params.id) as Record<string, unknown> | undefined;
-
-  if (!row) {
-    res.status(404).json({ error: 'Venue booking not found' });
-    return;
-  }
-
-  res.json({ booking: enrichVenueBooking(db, row, req.user!.permissions.viewCustomerContact) });
+venuesRouter.get('/bookings/:id', canViewBookings, async (req, res) => {
+  res.json({ booking: await venueBookingDetail(await getDb(), param(req, 'id'), req.user!.permissions) });
 });
 
-const createVenueBookingSchema = z.object({
+const slotField = z.enum(['MORNING', 'EVENING', 'FULL_DAY']);
+const bookingFields = z.object({
   venueId: z.string().min(1),
-  customerName: z.string().min(2),
-  primaryPhone: z.string().min(7),
-  alternatePhone: z.string().optional().nullable(),
-  email: z.string().email().optional().or(z.literal('')).nullable(),
-  address: z.string().optional().nullable(),
-  eventName: z.string().min(2),
-  eventType: z.string().min(2),
-  eventDate: z.string().refine(isValidYmd, 'Invalid event date (YYYY-MM-DD)'),
+  customerName: z.string().trim().min(2).max(200),
+  primaryPhone: z.string().trim().min(7).max(30),
+  alternatePhone: optionalText,
+  email: optionalEmail,
+  address: optionalText,
+  eventName: z.string().trim().min(2).max(200),
+  eventType: z.string().trim().min(2).max(100),
+  eventDate: ymd('event date'),
   bookingType: z.enum(['HALF_DAY', 'FULL_DAY']),
-  slot: z.enum(['MORNING', 'EVENING', 'FULL_DAY']),
+  slot: slotField,
+  guestCount: z.coerce.number().int().min(1),
+  agreedAmount: money,
+  paymentDueDate: optionalDate,
+  specialInstructions: optionalText,
+  internalNotes: optionalText,
+  allowPastDate: z.boolean().optional(),
+});
+const createBookingSchema = bookingFields.extend({
   guestCount: z.coerce.number().int().min(1).default(50),
-  agreedAmount: z.coerce.number().min(0),
-  advanceAmount: z.coerce.number().min(0).default(0),
-  advancePaymentMethod: z.enum(['CASH', 'UPI', 'BANK_TRANSFER', 'CARD', 'OTHER']).default('UPI'),
-  advanceTransactionRef: z.string().optional().nullable(),
-  paymentDueDate: z.string().optional().nullable(),
-  specialInstructions: z.string().optional().nullable(),
-  internalNotes: z.string().optional().nullable(),
+  advanceAmount: money.default(0),
+  advancePaymentMethod: paymentMethod.default('UPI'),
+  advanceTransactionRef: optionalText,
 });
 
-// Create Venue Booking (Concurrency-safe via BEGIN IMMEDIATE + venue_slot_locks)
-venuesRouter.post('/bookings', requirePermission('manageVenueBookings'), (req, res) => {
-  const parsed = createVenueBookingSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid venue booking payload' });
-    return;
+const bookingTypeFor = (slot: VenueSlot) => (slot === 'FULL_DAY' ? 'FULL_DAY' : 'HALF_DAY');
+
+function slotTimes({ venueSlots: s }: SystemSettings, slot: VenueSlot) {
+  if (slot === 'MORNING') return { start_time: s.morningStart, end_time: s.morningEnd };
+  if (slot === 'EVENING') return { start_time: s.eveningStart, end_time: s.eveningEnd };
+  return { start_time: s.fullDayStart, end_time: s.fullDayEnd };
+}
+
+const listPrice = (venue: Row, slot: VenueSlot): number =>
+  ({ MORNING: venue.morning_base_price, EVENING: venue.evening_base_price, FULL_DAY: venue.full_day_base_price })[slot];
+
+function assertVenueCapacity(venue: Row, guests: number): void {
+  if (guests > venue.capacity) {
+    throw new HttpError(400, `${venue.name} holds at most ${venue.capacity} guests (${guests} entered)`);
   }
-  const d = parsed.data;
+}
 
-  // Enforce bookingType <-> slot consistency
-  if (d.bookingType === 'FULL_DAY' && d.slot !== 'FULL_DAY') {
-    res.status(400).json({ error: 'Full Day booking must use FULL_DAY slot' });
-    return;
+function assertTypeMatchesSlot(type: string | undefined, slot: VenueSlot): void {
+  if (type && type !== bookingTypeFor(slot)) {
+    throw new HttpError(
+      400,
+      type === 'FULL_DAY' ? 'Full Day booking must use the Full Day slot' : 'Half Day booking must use the Morning or Evening slot'
+    );
   }
-  if (d.bookingType === 'HALF_DAY' && d.slot === 'FULL_DAY') {
-    res.status(400).json({ error: 'Half Day booking must select MORNING or EVENING slot' });
-    return;
+}
+
+venuesRouter.post('/bookings', canManageBookings, async (req, res) => {
+  const d = parseBody(createBookingSchema, req.body);
+  const permissions = req.user!.permissions;
+  assertTypeMatchesSlot(d.bookingType, d.slot);
+  assertNotPast(d.eventDate, d.allowPastDate);
+  if (d.advanceAmount > d.agreedAmount) throw new HttpError(400, 'Advance payment cannot exceed agreed booking amount');
+  if (d.advanceAmount > 0 && !permissions.managePayments) {
+    throw new HttpError(403, 'You do not have permission to record payments. Save the booking without an advance.');
   }
-  if (d.advanceAmount > d.agreedAmount + 0.01) {
-    res.status(400).json({ error: 'Advance payment cannot exceed agreed booking amount' });
-    return;
-  }
 
-  const db = getDb();
-  const actor = { id: req.user!.id, name: req.user!.name, role: req.user!.role };
+  const db = await getDb();
+  const actor = actorOf(req);
+  const bookingId = await runInTransaction(db, async (tx) => {
+    // Locking the venue makes simultaneous bookings for it run one after the other.
+    const venue = await tx.venues.lock(d.venueId);
+    if (!venue || !venue.is_active) throw new HttpError(404, 'Selected venue was not found or is inactive');
+    assertVenueCapacity(venue, d.guestCount);
+    if (!permissions.setPrices && d.agreedAmount !== listPrice(venue, d.slot)) {
+      throw new HttpError(403, `You cannot change prices. The price for this slot is ₹${listPrice(venue, d.slot)}.`);
+    }
+    await assertVenueSlotFree(tx, venue.id, d.eventDate, d.slot);
 
-  try {
-    const bookingId = runInTransaction(db, (tx) => {
-      const venue = tx
-        .prepare('SELECT * FROM venues WHERE id = ? AND is_active = 1')
-        .get(d.venueId) as { id: string; name: string; code: string } | undefined;
-      if (!venue) {
-        throw new HttpError(404, 'Selected venue was not found or is inactive');
-      }
+    const settings = await getSystemSettings(tx);
+    const { customer } = await upsertCustomerByMobile(tx, { ...d, name: d.customerName, phone: d.primaryPhone }, actor.id);
+    const now = nowIso();
+    const booking = {
+      id: crypto.randomUUID(),
+      booking_code: await nextSequenceCode(tx, settings.bookingPrefixes.venue, d.eventDate),
+      venue_id: venue.id,
+      customer_id: customer.id,
+      customer_name: d.customerName,
+      primary_phone: d.primaryPhone,
+      alternate_phone: customer.alternate_phone,
+      email: customer.email,
+      address: customer.address,
+      event_name: d.eventName,
+      event_type: d.eventType,
+      event_date: d.eventDate,
+      booking_type: bookingTypeFor(d.slot),
+      slot: d.slot,
+      ...slotTimes(settings, d.slot),
+      guest_count: d.guestCount,
+      agreed_amount: roundMoney(d.agreedAmount),
+      total_paid: 0,
+      total_refunded: 0,
+      gst_rate: settings.tax.enabled ? settings.tax.venueRatePct : 0,
+      payment_due_date: d.paymentDueDate || null,
+      special_instructions: d.specialInstructions || null,
+      internal_notes: d.internalNotes || null,
+      booking_status: 'CONFIRMED',
+      cancellation_fee: 0,
+      cancellation_reason: null,
+      cancelled_at: null,
+      cancelled_by: null,
+      no_show_charge: null,
+      documents: [],
+      created_by: actor.id,
+      updated_by: actor.id,
+      created_at: now,
+      updated_at: now,
+    };
+    await tx.venue_bookings.insert(booking);
 
-      const avail = getVenueDateAvailability(tx, d.venueId, d.eventDate);
-      if (d.slot === 'MORNING' && !avail.morning.available) {
-        throw new HttpError(409, avail.morning.reason || 'Morning slot is not available');
-      }
-      if (d.slot === 'EVENING' && !avail.evening.available) {
-        throw new HttpError(409, avail.evening.reason || 'Evening slot is not available');
-      }
-      if (d.slot === 'FULL_DAY' && !avail.fullDay.available) {
-        throw new HttpError(409, avail.fullDay.reason || 'Full Day is unavailable for this date');
-      }
-
-      const settings = getSystemSettings(tx);
-      const startTime =
-        d.slot === 'MORNING'
-          ? settings.venueSlots.morningStart
-          : d.slot === 'EVENING'
-          ? settings.venueSlots.eveningStart
-          : settings.venueSlots.fullDayStart;
-      const endTime =
-        d.slot === 'MORNING'
-          ? settings.venueSlots.morningEnd
-          : d.slot === 'EVENING'
-          ? settings.venueSlots.eveningEnd
-          : settings.venueSlots.fullDayEnd;
-
-      const { customer } = upsertCustomerByMobile(
+    if (d.advanceAmount > 0) {
+      await recordPaymentInTx(
         tx,
         {
-          name: d.customerName,
-          phone: d.primaryPhone,
-          alternatePhone: d.alternatePhone,
-          email: d.email || null,
-          address: d.address,
+          bookingCategory: 'VENUE',
+          bookingId: booking.id,
+          amount: d.advanceAmount,
+          paymentMethod: d.advancePaymentMethod,
+          transactionRef: d.advanceTransactionRef,
+          notes: 'Advance payment at booking creation',
         },
-        actor.id
+        actor
       );
-
-      const prefix = settings.bookingPrefixes.venue || venue.code || 'VEN';
-      const bookingCode = nextSequenceCode(tx, prefix, d.eventDate, 3);
-      const id = crypto.randomUUID();
-      const now = nowIso();
-
-      tx.prepare(
-        `INSERT INTO venue_bookings (
-           id, booking_code, venue_id, customer_id, customer_name, primary_phone,
-           alternate_phone, email, address, event_name, event_type, event_date,
-           booking_type, slot, start_time, end_time, guest_count, agreed_amount,
-           payment_due_date, special_instructions, internal_notes, booking_status,
-           created_by, updated_by, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', ?, ?, ?, ?)`
-      ).run(
-        id,
-        bookingCode,
-        d.venueId,
-        customer.id,
-        d.customerName.trim(),
-        d.primaryPhone.trim(),
-        d.alternatePhone?.trim() || null,
-        d.email?.trim() || null,
-        d.address?.trim() || null,
-        d.eventName.trim(),
-        d.eventType.trim(),
-        d.eventDate,
-        d.bookingType,
-        d.slot,
-        startTime,
-        endTime,
-        d.guestCount,
-        roundMoney(d.agreedAmount),
-        d.paymentDueDate || null,
-        d.specialInstructions?.trim() || null,
-        d.internalNotes?.trim() || null,
-        actor.id,
-        actor.id,
-        now,
-        now
-      );
-
-      syncVenueSlotLocks(tx, {
-        bookingId: id,
-        venueId: d.venueId,
-        eventDate: d.eventDate,
-        slot: d.slot,
-        bookingStatus: 'CONFIRMED',
-        releaseNoShowSlot: settings.venueSlots.releaseNoShowSlot,
-      });
-
-      if (d.advanceAmount > 0) {
-        recordPaymentInTx(
-          tx,
-          {
-            bookingCategory: 'VENUE',
-            bookingId: id,
-            entryType: 'PAYMENT',
-            paymentDate: todayYmd(),
-            amount: d.advanceAmount,
-            paymentMethod: d.advancePaymentMethod as PaymentMethod,
-            transactionRef: d.advanceTransactionRef,
-            notes: 'Advance payment at booking creation',
-          },
-          actor
-        );
-      }
-
-      logActivity(
-        tx,
-        actor,
-        'CREATE',
-        'VENUE_BOOKING',
-        id,
-        bookingCode,
-        `Confirmed ${d.slot} venue booking ${bookingCode} for ${d.customerName} on ${d.eventDate}`,
-        { venueId: d.venueId, eventDate: d.eventDate, slot: d.slot, agreedAmount: d.agreedAmount }
-      );
-
-      return id;
-    });
-
-    const createdRow = db
-      .prepare(
-        `SELECT vb.*, v.name as venue_name,
-                cu.name as created_by_name, uu.name as updated_by_name, xau.name as cancelled_by_name
-         FROM venue_bookings vb
-         JOIN venues v ON v.id = vb.venue_id
-         LEFT JOIN users cu ON cu.id = vb.created_by
-         LEFT JOIN users uu ON uu.id = vb.updated_by
-         LEFT JOIN users xau ON xau.id = vb.cancelled_by
-         WHERE vb.id = ?`
-      )
-      .get(bookingId) as Record<string, unknown>;
-
-    res.status(201).json({
-      booking: enrichVenueBooking(db, createdRow, req.user!.permissions.viewCustomerContact),
-    });
-  } catch (err: unknown) {
-    if (err instanceof HttpError) {
-      res.status(err.status).json({ error: err.message });
-      return;
     }
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('UNIQUE') || msg.includes('PRIMARY KEY')) {
-      res.status(409).json({ error: 'Selected venue slot was just booked by another user' });
-      return;
-    }
-    throw err;
-  }
-});
-
-// Edit / Reschedule Venue Booking
-const updateVenueBookingSchema = z.object({
-  venueId: z.string().min(1).optional(),
-  customerName: z.string().min(2).optional(),
-  primaryPhone: z.string().min(7).optional(),
-  alternatePhone: z.string().optional().nullable(),
-  email: z.string().email().optional().or(z.literal('')).nullable(),
-  address: z.string().optional().nullable(),
-  eventName: z.string().min(2).optional(),
-  eventType: z.string().min(2).optional(),
-  eventDate: z.string().refine(isValidYmd, 'Invalid event date').optional(),
-  bookingType: z.enum(['HALF_DAY', 'FULL_DAY']).optional(),
-  slot: z.enum(['MORNING', 'EVENING', 'FULL_DAY']).optional(),
-  guestCount: z.coerce.number().int().min(1).optional(),
-  agreedAmount: z.coerce.number().min(0).optional(),
-  paymentDueDate: z.string().optional().nullable(),
-  specialInstructions: z.string().optional().nullable(),
-  internalNotes: z.string().optional().nullable(),
-});
-
-venuesRouter.put('/bookings/:id', requirePermission('manageVenueBookings'), (req, res) => {
-  const parsed = updateVenueBookingSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid update payload' });
-    return;
-  }
-  const d = parsed.data;
-  const db = getDb();
-  const actor = { id: req.user!.id, name: req.user!.name, role: req.user!.role };
-
-  try {
-    runInTransaction(db, (tx) => {
-      const existing = tx
-        .prepare('SELECT * FROM venue_bookings WHERE id = ?')
-        .get(req.params.id) as Record<string, string | number | null> | undefined;
-      if (!existing) throw new HttpError(404, 'Venue booking not found');
-
-      const nextVenueId = d.venueId ?? String(existing.venue_id);
-      const nextDate = d.eventDate ?? String(existing.event_date);
-      const nextSlot = (d.slot ?? String(existing.slot)) as VenueSlot;
-      const nextType = (d.bookingType ?? (nextSlot === 'FULL_DAY' ? 'FULL_DAY' : 'HALF_DAY')) as VenueBookingType;
-
-      if (nextType === 'FULL_DAY' && nextSlot !== 'FULL_DAY') {
-        throw new HttpError(400, 'Full Day booking must use FULL_DAY slot');
-      }
-      if (nextType === 'HALF_DAY' && nextSlot === 'FULL_DAY') {
-        throw new HttpError(400, 'Half Day booking must select MORNING or EVENING slot');
-      }
-
-      const status = String(existing.booking_status);
-      const settings = getSystemSettings(tx);
-      if (status !== 'CANCELLED') {
-        const avail = getVenueDateAvailability(tx, nextVenueId, nextDate, req.params.id);
-        if (nextSlot === 'MORNING' && !avail.morning.available) {
-          throw new HttpError(409, avail.morning.reason || 'Morning slot unavailable');
-        }
-        if (nextSlot === 'EVENING' && !avail.evening.available) {
-          throw new HttpError(409, avail.evening.reason || 'Evening slot unavailable');
-        }
-        if (nextSlot === 'FULL_DAY' && !avail.fullDay.available) {
-          throw new HttpError(409, avail.fullDay.reason || 'Full Day slot unavailable');
-        }
-      }
-
-      const startTime =
-        nextSlot === 'MORNING'
-          ? settings.venueSlots.morningStart
-          : nextSlot === 'EVENING'
-          ? settings.venueSlots.eveningStart
-          : settings.venueSlots.fullDayStart;
-      const endTime =
-        nextSlot === 'MORNING'
-          ? settings.venueSlots.morningEnd
-          : nextSlot === 'EVENING'
-          ? settings.venueSlots.eveningEnd
-          : settings.venueSlots.fullDayEnd;
-
-      let customerId = String(existing.customer_id);
-      if (d.primaryPhone || d.customerName) {
-        const { customer } = upsertCustomerByMobile(
-          tx,
-          {
-            name: d.customerName ?? String(existing.customer_name),
-            phone: d.primaryPhone ?? String(existing.primary_phone),
-            alternatePhone: d.alternatePhone !== undefined ? d.alternatePhone : (existing.alternate_phone as string | null),
-            email: d.email !== undefined ? d.email : (existing.email as string | null),
-            address: d.address !== undefined ? d.address : (existing.address as string | null),
-          },
-          actor.id
-        );
-        customerId = customer.id;
-      }
-
-      tx.prepare(
-        `UPDATE venue_bookings SET
-           venue_id = ?, customer_id = ?, customer_name = ?, primary_phone = ?,
-           alternate_phone = ?, email = ?, address = ?, event_name = ?, event_type = ?,
-           event_date = ?, booking_type = ?, slot = ?, start_time = ?, end_time = ?,
-           guest_count = ?, agreed_amount = ?, payment_due_date = ?,
-           special_instructions = ?, internal_notes = ?, updated_by = ?, updated_at = ?
-         WHERE id = ?`
-      ).run(
-        nextVenueId,
-        customerId,
-        d.customerName?.trim() ?? String(existing.customer_name),
-        d.primaryPhone?.trim() ?? String(existing.primary_phone),
-        d.alternatePhone !== undefined ? (d.alternatePhone?.trim() || null) : existing.alternate_phone,
-        d.email !== undefined ? (d.email?.trim() || null) : existing.email,
-        d.address !== undefined ? (d.address?.trim() || null) : existing.address,
-        d.eventName?.trim() ?? String(existing.event_name),
-        d.eventType?.trim() ?? String(existing.event_type),
-        nextDate,
-        nextType,
-        nextSlot,
-        startTime,
-        endTime,
-        d.guestCount ?? Number(existing.guest_count),
-        d.agreedAmount !== undefined ? roundMoney(d.agreedAmount) : Number(existing.agreed_amount),
-        d.paymentDueDate !== undefined ? (d.paymentDueDate || null) : existing.payment_due_date,
-        d.specialInstructions !== undefined ? (d.specialInstructions?.trim() || null) : existing.special_instructions,
-        d.internalNotes !== undefined ? (d.internalNotes?.trim() || null) : existing.internal_notes,
-        actor.id,
-        nowIso(),
-        req.params.id
-      );
-
-      syncVenueSlotLocks(tx, {
-        bookingId: req.params.id,
-        venueId: nextVenueId,
-        eventDate: nextDate,
-        slot: nextSlot,
-        bookingStatus: status,
-        releaseNoShowSlot: settings.venueSlots.releaseNoShowSlot,
-      });
-
-      logActivity(
-        tx,
-        actor,
-        'UPDATE',
-        'VENUE_BOOKING',
-        req.params.id,
-        String(existing.booking_code),
-        `Updated venue booking ${existing.booking_code} (${nextDate}, ${nextSlot})`
-      );
-    });
-
-    const updatedRow = db
-      .prepare(
-        `SELECT vb.*, v.name as venue_name,
-                cu.name as created_by_name, uu.name as updated_by_name, xau.name as cancelled_by_name
-         FROM venue_bookings vb
-         JOIN venues v ON v.id = vb.venue_id
-         LEFT JOIN users cu ON cu.id = vb.created_by
-         LEFT JOIN users uu ON uu.id = vb.updated_by
-         LEFT JOIN users xau ON xau.id = vb.cancelled_by
-         WHERE vb.id = ?`
-      )
-      .get(req.params.id) as Record<string, unknown>;
-
-    res.json({
-      booking: enrichVenueBooking(db, updatedRow, req.user!.permissions.viewCustomerContact),
-    });
-  } catch (err: unknown) {
-    if (err instanceof HttpError) {
-      res.status(err.status).json({ error: err.message });
-      return;
-    }
-    throw err;
-  }
-});
-
-// Cancel Venue Booking
-const cancelVenueSchema = z.object({
-  cancellationFee: z.coerce.number().min(0).default(0),
-  cancellationReason: z.string().min(2).default('Cancelled by customer'),
-  refundAmount: z.coerce.number().min(0).default(0),
-  refundMethod: z.enum(['CASH', 'UPI', 'BANK_TRANSFER', 'CARD', 'OTHER']).default('BANK_TRANSFER'),
-  refundTransactionRef: z.string().optional().nullable(),
-});
-
-venuesRouter.post('/bookings/:id/cancel', requirePermission('manageVenueBookings'), (req, res) => {
-  const parsed = cancelVenueSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid cancellation input' });
-    return;
-  }
-  const d = parsed.data;
-  const db = getDb();
-  const actor = { id: req.user!.id, name: req.user!.name, role: req.user!.role };
-
-  try {
-    runInTransaction(db, (tx) => {
-      const existing = tx
-        .prepare('SELECT * FROM venue_bookings WHERE id = ?')
-        .get(req.params.id) as Record<string, unknown> | undefined;
-      if (!existing) throw new HttpError(404, 'Venue booking not found');
-      if (existing.booking_status === 'CANCELLED') {
-        throw new HttpError(400, 'Booking is already cancelled');
-      }
-
-      const now = nowIso();
-      tx.prepare(
-        `UPDATE venue_bookings SET
-           booking_status = 'CANCELLED',
-           cancellation_fee = ?,
-           cancellation_reason = ?,
-           cancelled_at = ?,
-           cancelled_by = ?,
-           updated_by = ?,
-           updated_at = ?
-         WHERE id = ?`
-      ).run(
-        roundMoney(d.cancellationFee),
-        d.cancellationReason.trim(),
-        now,
-        actor.id,
-        actor.id,
-        now,
-        req.params.id
-      );
-
-      // Immediately release slot locks
-      tx.prepare('DELETE FROM venue_slot_locks WHERE booking_id = ?').run(req.params.id);
-
-      if (d.refundAmount > 0) {
-        if (!req.user!.permissions.issueRefunds && !req.user!.permissions.managePayments) {
-          throw new HttpError(403, 'Insufficient permissions to issue refund');
-        }
-        recordPaymentInTx(
-          tx,
-          {
-            bookingCategory: 'VENUE',
-            bookingId: req.params.id,
-            entryType: 'REFUND',
-            paymentDate: todayYmd(),
-            amount: d.refundAmount,
-            paymentMethod: d.refundMethod as PaymentMethod,
-            transactionRef: d.refundTransactionRef,
-            notes: `Cancellation refund: ${d.cancellationReason}`,
-          },
-          actor
-        );
-      }
-
-      logActivity(
-        tx,
-        actor,
-        'CANCEL',
-        'VENUE_BOOKING',
-        req.params.id,
-        String(existing.booking_code),
-        `Cancelled venue booking ${existing.booking_code} (Fee: ₹${d.cancellationFee}, Refund: ₹${d.refundAmount})`,
-        { reason: d.cancellationReason, cancellationFee: d.cancellationFee, refundAmount: d.refundAmount }
-      );
-    });
-
-    const row = db
-      .prepare(
-        `SELECT vb.*, v.name as venue_name,
-                cu.name as created_by_name, uu.name as updated_by_name, xau.name as cancelled_by_name
-         FROM venue_bookings vb
-         JOIN venues v ON v.id = vb.venue_id
-         LEFT JOIN users cu ON cu.id = vb.created_by
-         LEFT JOIN users uu ON uu.id = vb.updated_by
-         LEFT JOIN users xau ON xau.id = vb.cancelled_by
-         WHERE vb.id = ?`
-      )
-      .get(req.params.id) as Record<string, unknown>;
-
-    res.json({ booking: enrichVenueBooking(db, row, req.user!.permissions.viewCustomerContact) });
-  } catch (err: unknown) {
-    if (err instanceof HttpError) {
-      res.status(err.status).json({ error: err.message });
-      return;
-    }
-    throw err;
-  }
-});
-
-venuesRouter.post('/bookings/:id/status', requirePermission('manageVenueBookings'), (req, res) => {
-  const status = String(req.body?.status || '') as VenueBookingStatus;
-  if (!['CONFIRMED', 'COMPLETED', 'NO_SHOW'].includes(status)) {
-    res.status(400).json({ error: 'Valid status (CONFIRMED, COMPLETED, NO_SHOW) required' });
-    return;
-  }
-
-  const db = getDb();
-  const actor = { id: req.user!.id, name: req.user!.name, role: req.user!.role };
-
-  try {
-    runInTransaction(db, (tx) => {
-      const existing = tx
-        .prepare('SELECT * FROM venue_bookings WHERE id = ?')
-        .get(req.params.id) as Record<string, unknown> | undefined;
-      if (!existing) throw new HttpError(404, 'Venue booking not found');
-
-      const settings = getSystemSettings(tx);
-      if (status !== 'NO_SHOW' || !settings.venueSlots.releaseNoShowSlot) {
-        const avail = getVenueDateAvailability(
-          tx,
-          String(existing.venue_id),
-          String(existing.event_date),
-          req.params.id
-        );
-        const slot = String(existing.slot) as VenueSlot;
-        if (
-          (slot === 'MORNING' && !avail.morning.available) ||
-          (slot === 'EVENING' && !avail.evening.available) ||
-          (slot === 'FULL_DAY' && !avail.fullDay.available)
-        ) {
-          throw new HttpError(409, 'Slot is already occupied by another booking');
-        }
-      }
-
-      tx.prepare(
-        'UPDATE venue_bookings SET booking_status = ?, updated_by = ?, updated_at = ? WHERE id = ?'
-      ).run(status, actor.id, nowIso(), req.params.id);
-
-      syncVenueSlotLocks(tx, {
-        bookingId: req.params.id,
-        venueId: String(existing.venue_id),
-        eventDate: String(existing.event_date),
-        slot: String(existing.slot) as VenueSlot,
-        bookingStatus: status,
-        releaseNoShowSlot: settings.venueSlots.releaseNoShowSlot,
-      });
-
-      logActivity(
-        tx,
-        actor,
-        'STATUS_CHANGE',
-        'VENUE_BOOKING',
-        req.params.id,
-        String(existing.booking_code),
-        `Updated venue booking ${existing.booking_code} status to ${status}`
-      );
-    });
-
-    const row = db
-      .prepare(
-        `SELECT vb.*, v.name as venue_name,
-                cu.name as created_by_name, uu.name as updated_by_name, xau.name as cancelled_by_name
-         FROM venue_bookings vb
-         JOIN venues v ON v.id = vb.venue_id
-         LEFT JOIN users cu ON cu.id = vb.created_by
-         LEFT JOIN users uu ON uu.id = vb.updated_by
-         LEFT JOIN users xau ON xau.id = vb.cancelled_by
-         WHERE vb.id = ?`
-      )
-      .get(req.params.id) as Record<string, unknown>;
-
-    res.json({ booking: enrichVenueBooking(db, row, req.user!.permissions.viewCustomerContact) });
-  } catch (err: unknown) {
-    if (err instanceof HttpError) {
-      res.status(err.status).json({ error: err.message });
-      return;
-    }
-    throw err;
-  }
-});
-
-// Upload documents for a Venue Booking
-venuesRouter.post(
-  '/bookings/:id/documents',
-  requirePermission('manageVenueBookings'),
-  venueDocUpload.array('files', 10),
-  (req, res) => {
-    const db = getDb();
-    const existing = db
-      .prepare('SELECT id, booking_code FROM venue_bookings WHERE id = ?')
-      .get(req.params.id) as { id: string; booking_code: string } | undefined;
-
-    if (!existing) {
-      res.status(404).json({ error: 'Venue booking not found' });
-      return;
-    }
-
-    const files = (req.files as Express.Multer.File[]) || [];
-    if (!files.length) {
-      res.status(400).json({ error: 'No files uploaded' });
-      return;
-    }
-
-    const now = nowIso();
-    const insertDoc = db.prepare(
-      `INSERT INTO venue_booking_documents (id, venue_booking_id, original_name, stored_name, mime_type, size_bytes, uploaded_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-
-    const added = files.map((f) => {
-      const id = crypto.randomUUID();
-      insertDoc.run(id, existing.id, f.originalname, f.filename, f.mimetype, f.size, req.user!.id, now);
-      return {
-        id,
-        originalName: f.originalname,
-        url: `/uploads/venue-docs/${f.filename}`,
-        mimeType: f.mimetype,
-        sizeBytes: f.size,
-        createdAt: now,
-      };
-    });
-
-    logActivity(
-      db,
-      { id: req.user!.id, name: req.user!.name, role: req.user!.role },
-      'UPLOAD_DOCUMENTS',
+    await logActivity(
+      tx,
+      actor,
+      'CREATE',
       'VENUE_BOOKING',
-      existing.id,
-      existing.booking_code,
-      `Uploaded ${files.length} document(s) to ${existing.booking_code}`
+      booking.id,
+      booking.booking_code,
+      `Confirmed ${d.slot} venue booking ${booking.booking_code} for ${d.customerName} on ${d.eventDate}`,
+      { venueId: venue.id, eventDate: d.eventDate, slot: d.slot, agreedAmount: booking.agreed_amount }
     );
+    return booking.id;
+  });
+  res.status(201).json({ booking: await venueBookingDetail(db, bookingId, permissions) });
+});
 
-    res.status(201).json({ documents: added });
-  }
-);
+venuesRouter.put('/bookings/:id', canManageBookings, async (req, res) => {
+  const d = parseBody(bookingFields.partial(), req.body);
+  const permissions = req.user!.permissions;
+  const db = await getDb();
+  const actor = actorOf(req);
+  const id = param(req, 'id');
 
-venuesRouter.delete(
-  '/bookings/:id/documents/:docId',
-  requirePermission('manageVenueBookings'),
-  (req, res) => {
-    const db = getDb();
-    const doc = db
-      .prepare('SELECT * FROM venue_booking_documents WHERE id = ? AND venue_booking_id = ?')
-      .get(req.params.docId, req.params.id) as { id: string; stored_name: string; original_name: string } | undefined;
-    if (!doc) {
-      res.status(404).json({ error: 'Document not found' });
-      return;
+  await runInTransaction(db, async (tx) => {
+    const existing = await tx.venue_bookings.lock(id);
+    if (!existing) throw new HttpError(404, 'Venue booking not found');
+    if (existing.booking_status === 'CANCELLED') {
+      throw new HttpError(400, 'This booking is cancelled. Restore it before making changes.');
     }
-    db.prepare('DELETE FROM venue_booking_documents WHERE id = ?').run(doc.id);
-    safeDeleteUploadedFile(`venue-docs/${doc.stored_name}`);
-    res.json({ ok: true });
-  }
-);
+    const venueId = d.venueId ?? existing.venue_id;
+    const eventDate = d.eventDate ?? existing.event_date;
+    const slot = (d.slot ?? existing.slot) as VenueSlot;
+    const guestCount = d.guestCount ?? existing.guest_count;
+    const agreedAmount = d.agreedAmount !== undefined ? roundMoney(d.agreedAmount) : existing.agreed_amount;
+    const moved = venueId !== existing.venue_id || eventDate !== existing.event_date || slot !== existing.slot;
+    assertTypeMatchesSlot(d.bookingType, slot);
 
-venuesRouter.get('/bookings/:id/confirmation.pdf', async (req, res) => {
-  const db = getDb();
-  try {
-    const { buffer, filename } = await generateVenueConfirmationPdfBuffer(db, req.params.id);
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    res.send(buffer);
-  } catch (err: unknown) {
-    if (err instanceof HttpError) {
-      res.status(err.status).json({ error: err.message });
-      return;
+    const venue = await tx.venues.lock(venueId);
+    if (!venue) throw new HttpError(404, 'Venue not found');
+    if (guestCount !== existing.guest_count || venueId !== existing.venue_id) assertVenueCapacity(venue, guestCount);
+    if (!permissions.setPrices && agreedAmount !== existing.agreed_amount && !(moved && agreedAmount === listPrice(venue, slot))) {
+      throw new HttpError(403, 'You do not have permission to change prices');
     }
-    throw err;
+    if (moved) {
+      if (!venue.is_active) throw new HttpError(400, 'This venue is inactive');
+      if (eventDate !== existing.event_date) assertNotPast(eventDate, d.allowPastDate);
+      await assertVenueSlotFree(tx, venueId, eventDate, slot, id);
+    }
+
+    const changes: Row = {
+      venue_id: venueId,
+      event_name: d.eventName ?? existing.event_name,
+      event_type: d.eventType ?? existing.event_type,
+      event_date: eventDate,
+      booking_type: bookingTypeFor(slot),
+      slot,
+      guest_count: guestCount,
+      agreed_amount: agreedAmount,
+      payment_due_date: d.paymentDueDate !== undefined ? d.paymentDueDate || null : existing.payment_due_date,
+      special_instructions: d.specialInstructions !== undefined ? d.specialInstructions || null : existing.special_instructions,
+      internal_notes: d.internalNotes !== undefined ? d.internalNotes || null : existing.internal_notes,
+      updated_by: actor.id,
+      updated_at: nowIso(),
+      // Keep the agreed hours unless the slot itself changes.
+      ...(slot !== existing.slot ? slotTimes(await getSystemSettings(tx), slot) : {}),
+    };
+
+    const phone = d.primaryPhone && !isMasked(d.primaryPhone) ? d.primaryPhone : existing.primary_phone;
+    const contactChanged =
+      phone !== existing.primary_phone ||
+      (d.customerName && d.customerName !== existing.customer_name) ||
+      Boolean(d.alternatePhone || d.email || d.address);
+    if (contactChanged) {
+      const name = d.customerName ?? existing.customer_name;
+      const { customer } = await upsertCustomerByMobile(tx, { ...d, name, phone }, actor.id);
+      Object.assign(changes, {
+        customer_id: customer.id,
+        customer_name: name,
+        primary_phone: phone,
+        alternate_phone: customer.alternate_phone,
+        email: customer.email,
+        address: customer.address,
+      });
+    }
+    await tx.venue_bookings.patch(id, changes);
+    const price = agreedAmount !== existing.agreed_amount ? `, price ₹${existing.agreed_amount} → ₹${agreedAmount}` : '';
+    await logActivity(
+      tx,
+      actor,
+      'UPDATE',
+      'VENUE_BOOKING',
+      id,
+      existing.booking_code,
+      `Updated venue booking ${existing.booking_code} (${eventDate}, ${slot}${price})`
+    );
+  });
+  res.json({ booking: await venueBookingDetail(db, id, permissions) });
+});
+
+const cancelSchema = z.object({
+  cancellationFee: money.default(0),
+  cancellationReason: z.string().trim().min(2).max(500).default('Cancelled by customer'),
+  refundAmount: money.default(0),
+  refundMethod: paymentMethod.default('BANK_TRANSFER'),
+  refundTransactionRef: optionalText,
+});
+
+venuesRouter.post('/bookings/:id/cancel', canManageBookings, async (req, res) => {
+  const d = parseBody(cancelSchema, req.body);
+  if (d.refundAmount > 0 && !req.user!.permissions.issueRefunds) {
+    throw new HttpError(403, 'You do not have permission to issue refunds. Cancel without a refund and ask accounts to refund it.');
   }
+  const db = await getDb();
+  const actor = actorOf(req);
+  const id = param(req, 'id');
+
+  await runInTransaction(db, async (tx) => {
+    const existing = await tx.venue_bookings.lock(id);
+    if (!existing) throw new HttpError(404, 'Venue booking not found');
+    if (existing.booking_status === 'CANCELLED') throw new HttpError(400, 'Booking is already cancelled');
+    if (d.cancellationFee > existing.agreed_amount) {
+      throw new HttpError(400, 'Cancellation fee cannot be more than the booking amount');
+    }
+    const now = nowIso();
+    await tx.venue_bookings.patch(id, {
+      booking_status: 'CANCELLED',
+      cancellation_fee: roundMoney(d.cancellationFee),
+      cancellation_reason: d.cancellationReason,
+      cancelled_at: now,
+      cancelled_by: actor.id,
+      updated_by: actor.id,
+      updated_at: now,
+    });
+    if (d.refundAmount > 0) {
+      await recordPaymentInTx(
+        tx,
+        {
+          bookingCategory: 'VENUE',
+          bookingId: id,
+          entryType: 'REFUND',
+          amount: d.refundAmount,
+          paymentMethod: d.refundMethod,
+          transactionRef: d.refundTransactionRef,
+          notes: `Cancellation refund: ${d.cancellationReason}`,
+        },
+        actor
+      );
+    }
+    await logActivity(
+      tx,
+      actor,
+      'CANCEL',
+      'VENUE_BOOKING',
+      id,
+      existing.booking_code,
+      `Cancelled venue booking ${existing.booking_code} (Fee: ₹${d.cancellationFee}, Refund: ₹${d.refundAmount})`,
+      { reason: d.cancellationReason, cancellationFee: d.cancellationFee, refundAmount: d.refundAmount }
+    );
+  });
+  res.json({ booking: await venueBookingDetail(db, id, req.user!.permissions) });
+});
+
+venuesRouter.post('/bookings/:id/status', canManageBookings, async (req, res) => {
+  const { status } = parseBody(z.object({ status: z.enum(['CONFIRMED', 'COMPLETED', 'NO_SHOW']) }), req.body);
+  const db = await getDb();
+  const actor = actorOf(req);
+  const id = param(req, 'id');
+
+  await runInTransaction(db, async (tx) => {
+    const existing = await tx.venue_bookings.lock(id);
+    if (!existing) throw new HttpError(404, 'Venue booking not found');
+    const settings = await getSystemSettings(tx);
+    // Cancelled and no-show bookings may have given up their slot, so check before taking it back.
+    if (status !== 'NO_SHOW' && ['CANCELLED', 'NO_SHOW'].includes(existing.booking_status)) {
+      await tx.venues.lock(existing.venue_id);
+      await assertVenueSlotFree(tx, existing.venue_id, existing.event_date, existing.slot, id);
+    }
+    await tx.venue_bookings.patch(id, {
+      booking_status: status,
+      no_show_charge: status === 'NO_SHOW' ? noShowCharge(settings, bookingFinancials(existing).agreedAmount) : null,
+      cancellation_fee: 0,
+      cancellation_reason: null,
+      cancelled_at: null,
+      cancelled_by: null,
+      updated_by: actor.id,
+      updated_at: nowIso(),
+    });
+    await logActivity(
+      tx,
+      actor,
+      'STATUS_CHANGE',
+      'VENUE_BOOKING',
+      id,
+      existing.booking_code,
+      `Changed venue booking ${existing.booking_code} from ${existing.booking_status} to ${status}`
+    );
+  });
+  res.json({ booking: await venueBookingDetail(db, id, req.user!.permissions) });
+});
+
+// ---------------------------------------------------------------------------
+// Documents
+// ---------------------------------------------------------------------------
+
+venuesRouter.post('/bookings/:id/documents', canManageBookings, uploader.array('files', 10), async (req, res) => {
+  const db = await getDb();
+  const booking = await db.venue_bookings.get(param(req, 'id'));
+  if (!booking) throw new HttpError(404, 'Venue booking not found');
+  const stored = await storeFiles(db, req.files as Express.Multer.File[], 'venue-docs');
+  await db.venue_bookings.push(
+    booking.id,
+    'documents',
+    stored.map((f) => ({ ...f, uploaded_by: req.user!.id }))
+  );
+  await logActivity(
+    db,
+    actorOf(req),
+    'UPLOAD_DOCUMENTS',
+    'VENUE_BOOKING',
+    booking.id,
+    booking.booking_code,
+    `Uploaded ${stored.length} document(s) to ${booking.booking_code}`
+  );
+  res.status(201).json({ documents: stored.map(presentDocument) });
+});
+
+venuesRouter.delete('/bookings/:id/documents/:docId', canManageBookings, async (req, res) => {
+  const db = await getDb();
+  const booking = await db.venue_bookings.get(param(req, 'id'));
+  const doc = (booking?.documents as Row[] | undefined)?.find((d) => d.id === param(req, 'docId'));
+  if (!booking || !doc) throw new HttpError(404, 'Document not found');
+  await db.venue_bookings.pull(booking.id, 'documents', { id: doc.id });
+  await deleteFile(db, doc.id);
+  await logActivity(
+    db,
+    actorOf(req),
+    'DELETE_DOCUMENT',
+    'VENUE_BOOKING',
+    booking.id,
+    booking.booking_code,
+    `Deleted "${doc.original_name}" from ${booking.booking_code}`
+  );
+  res.json({ ok: true });
+});
+
+venuesRouter.get('/bookings/:id/confirmation.pdf', canViewBookings, async (req, res) => {
+  const db = await getDb();
+  sendPdf(res, await generateVenueConfirmationPdfBuffer(db, param(req, 'id'), req.user!.permissions.viewCustomerContact));
 });

@@ -1,5 +1,6 @@
-import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
+import { Request } from 'express';
+import { Db } from '../db/connection.js';
 import { nowIso } from '../utils/dates.js';
 
 export interface AuditActor {
@@ -8,8 +9,12 @@ export interface AuditActor {
   role: string;
 }
 
-export function logActivity(
-  db: DatabaseSync,
+export function actorOf(req: Request): AuditActor {
+  return { id: req.user!.id, name: req.user!.name, role: req.user!.role };
+}
+
+export async function logActivity(
+  db: Db,
   actor: AuditActor,
   action: string,
   entityType: string,
@@ -17,21 +22,18 @@ export function logActivity(
   entityCode: string | null,
   summary: string,
   details?: Record<string, unknown>
-): void {
-  db.prepare(
-    `INSERT INTO activity_logs (id, actor_id, actor_name, actor_role, action, entity_type, entity_id, entity_code, summary, details_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    crypto.randomUUID(),
-    actor.id,
-    actor.name,
-    actor.role,
+): Promise<void> {
+  await db.activity_logs.insert({
+    id: crypto.randomUUID(),
+    actor_id: actor.id,
+    actor_name: actor.name,
+    actor_role: actor.role,
     action,
-    entityType,
-    entityId,
-    entityCode,
+    entity_type: entityType,
+    entity_id: entityId,
+    entity_code: entityCode,
     summary,
-    details ? JSON.stringify(details) : null,
-    nowIso()
-  );
+    details: details ?? null,
+    created_at: nowIso(),
+  });
 }

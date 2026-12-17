@@ -17,6 +17,7 @@ export type PermissionKey =
   | 'viewDashboard'
   | 'manageVenueBookings'
   | 'manageHomestayBookings'
+  | 'setPrices'
   | 'manageProperties'
   | 'viewCalendar'
   | 'viewCustomers'
@@ -38,6 +39,7 @@ export const ALL_PERMISSIONS: { key: PermissionKey; label: string; description: 
   { key: 'viewDashboard', label: 'View Dashboard & KPIs', description: 'Access executive metrics and charts' },
   { key: 'manageVenueBookings', label: 'Manage Venue Bookings', description: 'Create, edit, reschedule, and cancel venue bookings' },
   { key: 'manageHomestayBookings', label: 'Manage Homestay Bookings', description: 'Create, edit, check-in, check-out, and cancel homestay stays' },
+  { key: 'setPrices', label: 'Set Prices & Discounts', description: 'Change agreed prices and give discounts; without this, bookings use the calculated price' },
   { key: 'manageProperties', label: 'Manage Properties & Rooms', description: 'Add/edit venues, homestay properties, rooms, and categories' },
   { key: 'viewCalendar', label: 'View Booking Calendar', description: 'Access unified and homestay availability calendars' },
   { key: 'viewCustomers', label: 'View Customers', description: 'View customer directory and booking history' },
@@ -63,6 +65,7 @@ export const DEFAULT_ROLE_PERMISSIONS: RolePermissionsMatrix = {
     viewDashboard: true,
     manageVenueBookings: true,
     manageHomestayBookings: true,
+    setPrices: true,
     manageProperties: true,
     viewCalendar: true,
     viewCustomers: true,
@@ -84,6 +87,7 @@ export const DEFAULT_ROLE_PERMISSIONS: RolePermissionsMatrix = {
     viewDashboard: true,
     manageVenueBookings: true,
     manageHomestayBookings: true,
+    setPrices: true,
     manageProperties: true,
     viewCalendar: true,
     viewCustomers: true,
@@ -105,6 +109,7 @@ export const DEFAULT_ROLE_PERMISSIONS: RolePermissionsMatrix = {
     viewDashboard: true,
     manageVenueBookings: true,
     manageHomestayBookings: true,
+    setPrices: true,
     manageProperties: true,
     viewCalendar: true,
     viewCustomers: true,
@@ -126,6 +131,7 @@ export const DEFAULT_ROLE_PERMISSIONS: RolePermissionsMatrix = {
     viewDashboard: true,
     manageVenueBookings: false,
     manageHomestayBookings: false,
+    setPrices: false,
     manageProperties: false,
     viewCalendar: true,
     viewCustomers: true,
@@ -147,6 +153,7 @@ export const DEFAULT_ROLE_PERMISSIONS: RolePermissionsMatrix = {
     viewDashboard: true,
     manageVenueBookings: false,
     manageHomestayBookings: true,
+    setPrices: false,
     manageProperties: false,
     viewCalendar: true,
     viewCustomers: true,
@@ -178,7 +185,7 @@ export type HomestayBookingStatus =
   | 'CANCELLED'
   | 'NO_SHOW';
 
-export type PaymentStatus = 'UNPAID' | 'PARTIALLY_PAID' | 'FULLY_PAID' | 'REFUNDED';
+export type PaymentStatus = 'UNPAID' | 'PARTIALLY_PAID' | 'FULLY_PAID' | 'REFUNDED' | 'REFUND_DUE';
 
 export type PaymentMethod = 'CASH' | 'UPI' | 'BANK_TRANSFER' | 'CARD' | 'OTHER';
 
@@ -275,6 +282,17 @@ export interface SystemSettings {
     allowSameDayTurnover: boolean;
     weekendDays: number[]; // 0=Sun..6=Sat
   };
+  noShowPolicy: {
+    /** What a no-show customer owes: only what they already paid, the full price, or a fixed fee. */
+    charge: 'ADVANCE_ONLY' | 'FULL_AMOUNT' | 'FIXED_FEE';
+    fixedFee: number;
+  };
+  tax: {
+    /** Agreed prices are treated as GST-inclusive; the breakdown is printed on PDFs. */
+    enabled: boolean;
+    venueRatePct: number;
+    homestayRatePct: number;
+  };
   bookingPrefixes: {
     venue: string;
     homestay: string;
@@ -311,6 +329,15 @@ export const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
     allowSameDayTurnover: true,
     weekendDays: [5, 6],
   },
+  noShowPolicy: {
+    charge: 'ADVANCE_ONLY',
+    fixedFee: 0,
+  },
+  tax: {
+    enabled: false,
+    venueRatePct: 0,
+    homestayRatePct: 0,
+  },
   bookingPrefixes: {
     venue: 'VEN',
     homestay: 'HMS',
@@ -329,6 +356,7 @@ export interface AuthUser {
   permissions: Record<PermissionKey, boolean>;
   isActive: boolean;
   lastLoginAt: string | null;
+  mustChangePassword: boolean;
 }
 
 export const EVENT_TYPES = [
@@ -362,3 +390,14 @@ export const COMMON_FACILITIES = [
   'Breakfast Included',
   'Wheelchair Accessible',
 ];
+
+export const MIN_PASSWORD_LENGTH = 8;
+
+/** Reports that need more than the general "View Reports" permission. */
+export const REPORT_EXTRA_PERMISSION: Partial<Record<ReportType, PermissionKey>> = {
+  property_wise_revenue: 'viewProfitability',
+  net_profit: 'viewProfitability',
+  expenses: 'viewExpenses',
+  payment_collection_history: 'viewPayments',
+  outstanding_payments: 'viewPayments',
+};

@@ -1,10 +1,11 @@
-import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
-import { maskEmail, maskPhone, normalizePhone } from '../utils/crypto.js';
+import { Db, Row, searchFilter } from '../db/connection.js';
+import { isMasked, maskEmail, maskPhone, normalizePhone } from '../utils/crypto.js';
 import { nowIso } from '../utils/dates.js';
-import { computeBookingFinancials, getPaymentTotalsForBooking } from './finance.js';
+import { HttpError } from '../utils/http.js';
+import { bookingFinancials, sumMoney } from './finance.js';
 
-export interface CustomerUpsertInput {
+export interface CustomerInput {
   name: string;
   phone: string;
   alternatePhone?: string | null;
@@ -13,196 +14,112 @@ export interface CustomerUpsertInput {
   notes?: string | null;
 }
 
-export interface CustomerRow {
-  id: string;
-  name: string;
-  phone: string;
-  phone_normalized: string;
-  alternate_phone: string | null;
-  email: string | null;
-  address: string | null;
-  notes: string | null;
-  created_at: string;
-  updated_at: string;
+/** A blank or masked value means "not provided", so it must not replace what is already stored. */
+function provided(next: string | null | undefined, existing: string | null = null): string | null {
+  const value = next?.trim();
+  return value && !isMasked(value) ? value : existing;
 }
 
-export function upsertCustomerByMobile(
-  db: DatabaseSync,
-  input: CustomerUpsertInput,
+export async function upsertCustomerByMobile(
+  db: Db,
+  input: CustomerInput,
   actorId: string | null
-): { customer: CustomerRow; isExisting: boolean } {
+): Promise<{ customer: Row; isExisting: boolean }> {
+  if (isMasked(input.phone)) throw new HttpError(400, 'Enter the full mobile number');
   const normalized = normalizePhone(input.phone);
-  if (normalized.length < 7) {
-    throw new Error('Valid primary contact number (at least 7 digits) is required');
+  if (normalized.length < 7 || normalized.length > 15) {
+    throw new HttpError(400, 'Enter a valid mobile number');
   }
 
   const now = nowIso();
-  const existing = db
-    .prepare('SELECT * FROM customers WHERE phone_normalized = ?')
-    .get(normalized) as CustomerRow | undefined;
+  const existing = await db.customers.one({ phone_normalized: normalized });
+  const fields = {
+    name: input.name.trim() || existing?.name,
+    phone: input.phone.trim(),
+    alternate_phone: provided(input.alternatePhone, existing?.alternate_phone),
+    email: provided(input.email, existing?.email),
+    address: provided(input.address, existing?.address),
+    notes: provided(input.notes, existing?.notes),
+    updated_by: actorId,
+    updated_at: now,
+  };
 
   if (existing) {
-    const nextName = input.name.trim() || existing.name;
-    const nextAlt = input.alternatePhone !== undefined ? (input.alternatePhone?.trim() || null) : existing.alternate_phone;
-    const nextEmail = input.email !== undefined ? (input.email?.trim() || null) : existing.email;
-    const nextAddress = input.address !== undefined ? (input.address?.trim() || null) : existing.address;
-    const nextNotes = input.notes !== undefined ? (input.notes?.trim() || null) : existing.notes;
-
-    db.prepare(
-      `UPDATE customers
-       SET name = ?, phone = ?, alternate_phone = ?, email = ?, address = ?, notes = ?, updated_by = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(
-      nextName,
-      input.phone.trim(),
-      nextAlt,
-      nextEmail,
-      nextAddress,
-      nextNotes,
-      actorId,
-      now,
-      existing.id
-    );
-
-    const updated = db.prepare('SELECT * FROM customers WHERE id = ?').get(existing.id) as unknown as CustomerRow;
-    return { customer: updated, isExisting: true };
+    await db.customers.patch(existing.id, fields);
+    return { customer: { ...existing, ...fields }, isExisting: true };
   }
-
-  const id = crypto.randomUUID();
-  db.prepare(
-    `INSERT INTO customers (id, name, phone, phone_normalized, alternate_phone, email, address, notes, created_by, updated_by, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    input.name.trim(),
-    input.phone.trim(),
-    normalized,
-    input.alternatePhone?.trim() || null,
-    input.email?.trim() || null,
-    input.address?.trim() || null,
-    input.notes?.trim() || null,
-    actorId,
-    actorId,
-    now,
-    now
-  );
-
-  const created = db.prepare('SELECT * FROM customers WHERE id = ?').get(id) as unknown as CustomerRow;
-  return { customer: created, isExisting: false };
+  const customer = {
+    id: crypto.randomUUID(),
+    ...fields,
+    phone_normalized: normalized,
+    created_by: actorId,
+    created_at: now,
+  };
+  await db.customers.insert(customer);
+  return { customer, isExisting: false };
 }
 
-export function lookupCustomerByPhone(db: DatabaseSync, phone: string): CustomerRow | null {
+export async function lookupCustomerByPhone(db: Db, phone: string): Promise<Row | null> {
   const normalized = normalizePhone(phone);
-  if (normalized.length < 7) return null;
-  const row = db
-    .prepare('SELECT * FROM customers WHERE phone_normalized = ?')
-    .get(normalized) as unknown as CustomerRow | undefined;
-  return row ?? null;
+  return normalized.length < 7 ? null : db.customers.one({ phone_normalized: normalized });
 }
 
-export function listCustomersWithMetrics(
-  db: DatabaseSync,
-  search = '',
-  canViewContact = true
-) {
-  const rows = db
-    .prepare(
-      `SELECT * FROM customers
-       WHERE (? = '' OR name LIKE ? OR phone LIKE ? OR phone_normalized LIKE ? OR COALESCE(email,'') LIKE ?)
-       ORDER BY updated_at DESC`
-    )
-    .all(search, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`) as unknown as CustomerRow[];
+export function presentCustomer(c: Row, canViewContact: boolean) {
+  return {
+    id: c.id as string,
+    name: c.name as string,
+    phone: canViewContact ? c.phone : maskPhone(c.phone),
+    alternatePhone: canViewContact ? c.alternate_phone : maskPhone(c.alternate_phone),
+    email: canViewContact ? c.email : maskEmail(c.email),
+    address: canViewContact ? c.address : c.address ? 'Protected' : null,
+    notes: c.notes,
+    createdAt: c.created_at,
+    updatedAt: c.updated_at,
+  };
+}
 
-  return rows.map((c) => {
-    const venueBookings = db
-      .prepare(
-        `SELECT vb.*, v.name as venue_name
-         FROM venue_bookings vb
-         JOIN venues v ON v.id = vb.venue_id
-         WHERE vb.customer_id = ?
-         ORDER BY vb.event_date DESC`
-      )
-      .all(c.id) as Array<{
-      id: string;
-      booking_code: string;
-      venue_name: string;
-      event_name: string;
-      event_type: string;
-      event_date: string;
-      slot: string;
-      agreed_amount: number;
-      booking_status: string;
-      cancellation_fee: number;
-    }>;
+export function spendTotals(bookings: Row[]) {
+  const fins = bookings.map(bookingFinancials);
+  return {
+    totalBilled: sumMoney(fins, (f) => f.effectiveRevenue),
+    totalSpent: sumMoney(fins, (f) => f.netPaid),
+    outstandingBalance: sumMoney(fins, (f) => f.balanceDue),
+  };
+}
 
-    const homestayBookings = db
-      .prepare(
-        `SELECT hb.*, p.name as property_name
-         FROM homestay_bookings hb
-         JOIN properties p ON p.id = hb.property_id
-         WHERE hb.customer_id = ?
-         ORDER BY hb.check_in_date DESC`
-      )
-      .all(c.id) as Array<{
-      id: string;
-      booking_code: string;
-      property_name: string;
-      check_in_date: string;
-      check_out_date: string;
-      nights: number;
-      agreed_price: number;
-      booking_status: string;
-      cancellation_fee: number;
-    }>;
+export const FINANCIAL_FIELDS = {
+  customer_id: 1,
+  booking_code: 1,
+  booking_status: 1,
+  agreed_amount: 1,
+  agreed_price: 1,
+  cancellation_fee: 1,
+  no_show_charge: 1,
+  total_paid: 1,
+  total_refunded: 1,
+} as const;
 
-    let totalBilled = 0;
-    let totalSpent = 0;
-    let outstandingBalance = 0;
+export async function listCustomersWithMetrics(db: Db, search: string, canViewContact: boolean) {
+  // Someone who only sees masked numbers must not be able to discover them through search.
+  const fields = canViewContact ? ['name', 'phone', 'phone_normalized', 'email'] : ['name'];
+  const customers = await db.customers.many(searchFilter(search, fields), { sort: { updated_at: -1 }, limit: 1000 });
+  const filter = { customer_id: { $in: customers.map((c) => c.id) } };
+  const [venue, homestay] = await Promise.all([
+    db.venue_bookings.many(filter, { project: FINANCIAL_FIELDS }),
+    db.homestay_bookings.many(filter, { project: FINANCIAL_FIELDS }),
+  ]);
+  const venueBy = Map.groupBy(venue, (b) => b.customer_id);
+  const homestayBy = Map.groupBy(homestay, (b) => b.customer_id);
 
-    for (const vb of venueBookings) {
-      const totals = getPaymentTotalsForBooking(db, 'VENUE', vb.id);
-      const fin = computeBookingFinancials({
-        agreedAmount: vb.agreed_amount,
-        bookingStatus: vb.booking_status,
-        cancellationFee: vb.cancellation_fee,
-        totalPaid: totals.totalPaid,
-        totalRefunded: totals.totalRefunded,
-      });
-      totalBilled += fin.effectiveRevenue;
-      totalSpent += fin.netPaid;
-      outstandingBalance += fin.balanceDue;
-    }
-
-    for (const hb of homestayBookings) {
-      const totals = getPaymentTotalsForBooking(db, 'HOMESTAY', hb.id);
-      const fin = computeBookingFinancials({
-        agreedAmount: hb.agreed_price,
-        bookingStatus: hb.booking_status,
-        cancellationFee: hb.cancellation_fee,
-        totalPaid: totals.totalPaid,
-        totalRefunded: totals.totalRefunded,
-      });
-      totalBilled += fin.effectiveRevenue;
-      totalSpent += fin.netPaid;
-      outstandingBalance += fin.balanceDue;
-    }
-
+  return customers.map((c) => {
+    const v = venueBy.get(c.id) ?? [];
+    const h = homestayBy.get(c.id) ?? [];
     return {
-      id: c.id,
-      name: c.name,
-      phone: canViewContact ? c.phone : maskPhone(c.phone),
-      alternatePhone: canViewContact ? c.alternate_phone : maskPhone(c.alternate_phone),
-      email: canViewContact ? c.email : maskEmail(c.email),
-      address: canViewContact ? c.address : (c.address ? 'Protected' : null),
-      notes: c.notes,
-      venueBookingsCount: venueBookings.length,
-      homestayBookingsCount: homestayBookings.length,
-      totalBookingsCount: venueBookings.length + homestayBookings.length,
-      totalBilled: Math.round(totalBilled * 100) / 100,
-      totalSpent: Math.round(totalSpent * 100) / 100,
-      outstandingBalance: Math.round(outstandingBalance * 100) / 100,
-      createdAt: c.created_at,
-      updatedAt: c.updated_at,
+      ...presentCustomer(c, canViewContact),
+      venueBookingsCount: v.length,
+      homestayBookingsCount: h.length,
+      totalBookingsCount: v.length + h.length,
+      ...spendTotals([...v, ...h]),
     };
   });
 }

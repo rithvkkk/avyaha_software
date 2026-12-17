@@ -52,12 +52,25 @@ export function eachDateInclusiveYmd(startYmd: string, endYmd: string): string[]
   return dates;
 }
 
+// Cloud servers run in UTC, so "today" is always worked out in the business time zone.
+const BUSINESS_TIME_ZONE = process.env.BUSINESS_TIME_ZONE || 'Asia/Kolkata';
+
 export function todayYmd(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: BUSINESS_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+}
+
+/** Human-readable date and time in the business time zone, for printed documents. */
+export function formatTimestamp(iso: string): string {
+  return new Date(iso).toLocaleString('en-IN', {
+    timeZone: BUSINESS_TIME_ZONE,
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
 }
 
 export function nowIso(): string {

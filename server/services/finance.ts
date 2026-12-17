@@ -1,5 +1,5 @@
-import { DatabaseSync } from 'node:sqlite';
-import { PaymentStatus } from '../../shared/types.js';
+import { PaymentStatus, SystemSettings } from '../../shared/types.js';
+import { Row } from '../db/connection.js';
 
 export interface BookingFinancialSummary {
   agreedAmount: number;
@@ -16,89 +16,51 @@ export function roundMoney(val: number): number {
   return Math.round((Number(val) || 0) * 100) / 100;
 }
 
-export function computeBookingFinancials(params: {
-  agreedAmount: number;
-  bookingStatus: string;
-  cancellationFee?: number;
-  totalPaid: number;
-  totalRefunded: number;
-}): BookingFinancialSummary {
-  const agreedAmount = roundMoney(params.agreedAmount);
-  const cancellationFee = roundMoney(params.cancellationFee ?? 0);
-  const totalPaid = roundMoney(params.totalPaid);
-  const totalRefunded = roundMoney(params.totalRefunded);
-  const netPaid = roundMoney(totalPaid - totalRefunded);
-
-  if (params.bookingStatus === 'CANCELLED') {
-    const effectiveRevenue = cancellationFee;
-    const balanceDue = roundMoney(Math.max(0, effectiveRevenue - netPaid));
-    const refundableAmount = roundMoney(Math.max(0, netPaid - effectiveRevenue));
-    let paymentStatus: PaymentStatus = 'UNPAID';
-    if (totalRefunded > 0 && netPaid <= effectiveRevenue) {
-      paymentStatus = 'REFUNDED';
-    } else if (netPaid <= 0) {
-      paymentStatus = 'UNPAID';
-    } else if (netPaid < effectiveRevenue) {
-      paymentStatus = 'PARTIALLY_PAID';
-    } else if (effectiveRevenue === 0 && netPaid > 0) {
-      // Advance collected but refund still pending
-      paymentStatus = 'PARTIALLY_PAID';
-    } else {
-      paymentStatus = 'FULLY_PAID';
-    }
-    return {
-      agreedAmount,
-      effectiveRevenue,
-      totalPaid,
-      totalRefunded,
-      netPaid,
-      balanceDue,
-      refundableAmount,
-      paymentStatus,
-    };
-  }
-
-  const effectiveRevenue = agreedAmount;
-  const balanceDue = roundMoney(Math.max(0, effectiveRevenue - netPaid));
-  let paymentStatus: PaymentStatus = 'UNPAID';
-  if (netPaid <= 0 && effectiveRevenue > 0) {
-    paymentStatus = 'UNPAID';
-  } else if (netPaid < effectiveRevenue) {
-    paymentStatus = 'PARTIALLY_PAID';
-  } else {
-    paymentStatus = 'FULLY_PAID';
-  }
-
-  return {
-    agreedAmount,
-    effectiveRevenue,
-    totalPaid,
-    totalRefunded,
-    netPaid,
-    balanceDue,
-    refundableAmount: 0,
-    paymentStatus,
-  };
+export function sumMoney<T>(items: T[], pick: (item: T) => number): number {
+  return roundMoney(items.reduce((sum, item) => sum + (Number(pick(item)) || 0), 0));
 }
 
-export function getPaymentTotalsForBooking(
-  db: DatabaseSync,
-  category: 'VENUE' | 'HOMESTAY',
-  bookingId: string
-): { totalPaid: number; totalRefunded: number } {
-  const col = category === 'VENUE' ? 'venue_booking_id' : 'homestay_booking_id';
-  const row = db
-    .prepare(
-      `SELECT
-         COALESCE(SUM(CASE WHEN entry_type = 'PAYMENT' THEN amount ELSE 0 END), 0) AS total_paid,
-         COALESCE(SUM(CASE WHEN entry_type = 'REFUND' THEN amount ELSE 0 END), 0) AS total_refunded
-       FROM payments
-       WHERE booking_category = ? AND ${col} = ? AND is_voided = 0`
-    )
-    .get(category, bookingId) as { total_paid: number; total_refunded: number };
+/** Works for both venue bookings (agreed_amount) and homestay bookings (agreed_price). */
+export function bookingFinancials(b: Row): BookingFinancialSummary {
+  const agreedAmount = roundMoney(b.agreed_amount ?? b.agreed_price ?? 0);
+  const totalPaid = roundMoney(b.total_paid ?? 0);
+  const totalRefunded = roundMoney(b.total_refunded ?? 0);
+  const netPaid = roundMoney(totalPaid - totalRefunded);
 
-  return {
-    totalPaid: roundMoney(row?.total_paid ?? 0),
-    totalRefunded: roundMoney(row?.total_refunded ?? 0),
-  };
+  let effectiveRevenue = agreedAmount;
+  if (b.booking_status === 'CANCELLED') {
+    effectiveRevenue = roundMoney(b.cancellation_fee ?? 0);
+  } else if (b.booking_status === 'NO_SHOW') {
+    // null = "advance only": the business keeps whatever was already paid and nothing more is owed.
+    effectiveRevenue = b.no_show_charge == null ? Math.max(0, netPaid) : roundMoney(b.no_show_charge);
+  }
+
+  const balanceDue = roundMoney(Math.max(0, effectiveRevenue - netPaid));
+  const refundableAmount = roundMoney(Math.max(0, netPaid - effectiveRevenue));
+
+  let paymentStatus: PaymentStatus;
+  if (refundableAmount > 0) paymentStatus = 'REFUND_DUE';
+  else if (b.booking_status === 'CANCELLED' && totalRefunded > 0 && balanceDue === 0) paymentStatus = 'REFUNDED';
+  else if (balanceDue === 0 && (netPaid > 0 || (effectiveRevenue === 0 && b.booking_status !== 'CANCELLED' && b.booking_status !== 'NO_SHOW')))
+    paymentStatus = 'FULLY_PAID';
+  else if (netPaid > 0) paymentStatus = 'PARTIALLY_PAID';
+  else paymentStatus = 'UNPAID';
+
+  return { agreedAmount, effectiveRevenue, totalPaid, totalRefunded, netPaid, balanceDue, refundableAmount, paymentStatus };
+}
+
+/** Amount to store on a booking when it is marked as a no-show. */
+export function noShowCharge(settings: SystemSettings, agreedAmount: number): number | null {
+  const { charge, fixedFee } = settings.noShowPolicy;
+  if (charge === 'FULL_AMOUNT') return roundMoney(agreedAmount);
+  if (charge === 'FIXED_FEE') return roundMoney(Math.min(fixedFee, agreedAmount));
+  return null;
+}
+
+/** Splits a GST-inclusive amount into taxable value and CGST/SGST halves. */
+export function gstBreakdown(inclusiveAmount: number, ratePct: number) {
+  const taxable = roundMoney(inclusiveAmount / (1 + ratePct / 100));
+  const tax = roundMoney(inclusiveAmount - taxable);
+  const cgst = roundMoney(tax / 2);
+  return { taxable, cgst, sgst: roundMoney(tax - cgst) };
 }

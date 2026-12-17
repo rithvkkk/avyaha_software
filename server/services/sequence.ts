@@ -1,28 +1,10 @@
-import { DatabaseSync } from 'node:sqlite';
+import { Db } from '../db/connection.js';
+import { todayYmd } from '../utils/dates.js';
 
-export function nextSequenceCode(
-  db: DatabaseSync,
-  prefix: string,
-  dateOrYear?: string,
-  padLength = 3
-): string {
-  const cleanPrefix = (prefix || 'DOC').toUpperCase().replace(/[^A-Z0-9]/g, '');
-  const year = dateOrYear && /^\d{4}/.test(dateOrYear)
-    ? dateOrYear.slice(0, 4)
-    : String(new Date().getFullYear());
-  const key = `${cleanPrefix}-${year}`;
-
-  const row = db
-    .prepare('SELECT last_seq FROM booking_sequences WHERE prefix_year = ?')
-    .get(key) as { last_seq: number } | undefined;
-
-  let nextSeq = 1;
-  if (row) {
-    nextSeq = row.last_seq + 1;
-    db.prepare('UPDATE booking_sequences SET last_seq = ? WHERE prefix_year = ?').run(nextSeq, key);
-  } else {
-    db.prepare('INSERT INTO booking_sequences (prefix_year, last_seq) VALUES (?, ?)').run(key, nextSeq);
-  }
-
-  return `${cleanPrefix}-${year}-${String(nextSeq).padStart(padLength, '0')}`;
+/** Returns the next code such as VEN-2026-001. Runs inside the caller's transaction, so numbers never repeat. */
+export async function nextSequenceCode(db: Db, prefix: string, date?: string, padLength = 3): Promise<string> {
+  const cleanPrefix = prefix.toUpperCase().replace(/[^A-Z0-9]/g, '') || 'DOC';
+  const key = `${cleanPrefix}-${(date || todayYmd()).slice(0, 4)}`;
+  const counter = await db.counters.increment(key, 'seq');
+  return `${key}-${String(counter.seq).padStart(padLength, '0')}`;
 }

@@ -1,61 +1,86 @@
-import multer from 'multer';
-import path from 'node:path';
-import fs from 'node:fs';
 import crypto from 'node:crypto';
+import multer from 'multer';
+import { Db, uploadsBucket } from '../db/connection.js';
+import { nowIso } from './dates.js';
+import { HttpError } from './http.js';
 
-export function getUploadsBaseDir(): string {
-  return process.env.NOVUS_UPLOADS_DIR
-    ? path.resolve(process.env.NOVUS_UPLOADS_DIR)
-    : path.resolve(process.cwd(), 'storage', 'uploads');
+// Vercel rejects requests above 4.5 MB, so files are held in memory and stored in MongoDB (GridFS).
+export const uploader = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 4 * 1024 * 1024, files: 10 },
+});
+
+export type UploadKind = 'venue-docs' | 'photos';
+
+/** Detects the real type from the file's first bytes; the browser-supplied type is not trusted. */
+function detectMime(buf: Buffer, originalName: string): string | null {
+  const hex = buf.subarray(0, 12).toString('hex');
+  const ascii = buf.subarray(0, 12).toString('latin1');
+  if (hex.startsWith('ffd8ff')) return 'image/jpeg';
+  if (hex.startsWith('89504e470d0a1a0a')) return 'image/png';
+  if (ascii.startsWith('GIF8')) return 'image/gif';
+  if (ascii.startsWith('RIFF') && ascii.slice(8, 12) === 'WEBP') return 'image/webp';
+  if (ascii.startsWith('%PDF-')) return 'application/pdf';
+  if (hex.startsWith('d0cf11e0') && /\.doc$/i.test(originalName)) return 'application/msword';
+  if (hex.startsWith('504b0304') && /\.docx$/i.test(originalName)) {
+    return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  }
+  return null;
 }
 
-export function createMulterUploader(subFolder: 'venue-docs' | 'properties' | 'rooms') {
-  const storage = multer.diskStorage({
-    destination(_req, _file, cb) {
-      const dir = path.join(getUploadsBaseDir(), subFolder);
-      fs.mkdirSync(dir, { recursive: true });
-      cb(null, dir);
-    },
-    filename(_req, file, cb) {
-      const ext = path.extname(file.originalname).toLowerCase().replace(/[^a-z0-9.]/g, '');
-      cb(null, `${crypto.randomUUID()}${ext}`);
-    },
-  });
-
-  return multer({
-    storage,
-    limits: {
-      fileSize: 10 * 1024 * 1024, // 10 MB max per file
-      files: 10,
-    },
-    fileFilter(_req, file, cb) {
-      const allowed = [
-        'image/jpeg',
-        'image/png',
-        'image/webp',
-        'image/gif',
-        'application/pdf',
-        'application/msword',
-        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        'text/plain',
-      ];
-      if (allowed.includes(file.mimetype)) {
-        cb(null, true);
-      } else {
-        cb(new Error(`Unsupported file type: ${file.mimetype}`));
-      }
-    },
-  });
+export interface StoredFile {
+  id: string;
+  original_name: string;
+  mime_type: string;
+  size_bytes: number;
+  created_at: string;
 }
 
-export function safeDeleteUploadedFile(relativeOrStoredPath: string): void {
-  try {
-    const clean = relativeOrStoredPath.replace(/^\/uploads\//, '');
-    const fullPath = path.resolve(getUploadsBaseDir(), clean);
-    if (fullPath.startsWith(getUploadsBaseDir()) && fs.existsSync(fullPath)) {
-      fs.unlinkSync(fullPath);
+export async function storeFiles(db: Db, files: Express.Multer.File[] | undefined, kind: UploadKind): Promise<StoredFile[]> {
+  if (!files?.length) throw new HttpError(400, 'No files uploaded');
+  const checked = files.map((file) => {
+    const mime = detectMime(file.buffer, file.originalname);
+    if (!mime || (kind === 'photos' && !mime.startsWith('image/'))) {
+      throw new HttpError(
+        400,
+        `"${file.originalname}" is not supported. Use ${kind === 'photos' ? 'JPG, PNG, WebP or GIF images' : 'images, PDF or Word files'}.`
+      );
     }
-  } catch {
-    // ignore cleanup failures
+    return { file, mime };
+  });
+
+  const stored: StoredFile[] = [];
+  for (const { file, mime } of checked) {
+    const id = crypto.randomUUID();
+    const name = file.originalname.replace(/[^\p{L}\p{N} ._()-]/gu, '_').slice(0, 150);
+    await new Promise<void>((resolve, reject) => {
+      const stream = uploadsBucket(db).openUploadStreamWithId(id as never, name, { metadata: { kind, mime } });
+      stream.on('finish', () => resolve());
+      stream.on('error', reject);
+      stream.end(file.buffer);
+    });
+    stored.push({ id, original_name: name, mime_type: mime, size_bytes: file.size, created_at: nowIso() });
+  }
+  return stored;
+}
+
+export const fileUrl = (id: string): string => `/api/files/${id}`;
+
+export async function readFile(db: Db, id: string) {
+  const bucket = uploadsBucket(db);
+  const [info] = await bucket.find({ _id: id as never }).toArray();
+  if (!info) return null;
+  const chunks: Buffer[] = [];
+  for await (const chunk of bucket.openDownloadStream(id as never)) chunks.push(chunk as Buffer);
+  const meta = info.metadata as { kind: UploadKind; mime: string };
+  return { buffer: Buffer.concat(chunks), name: info.filename, kind: meta.kind, mime: meta.mime };
+}
+
+/** Best effort: a leftover file is harmless, so a failed delete never fails the request. */
+export async function deleteFile(db: Db, idOrUrl: string): Promise<void> {
+  try {
+    await uploadsBucket(db).delete(idOrUrl.replace(/^\/api\/files\//, '') as never);
+  } catch (err) {
+    console.warn('[Novus] Could not delete stored file', err);
   }
 }

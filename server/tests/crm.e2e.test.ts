@@ -1,37 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import http from 'node:http';
 import ExcelJS from 'exceljs';
+import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import { ReportType } from '../../shared/types.js';
-import { closeDb } from '../db/connection.js';
+import { closeDb, getDb } from '../db/connection.js';
+import { resetReadyState } from '../db/schema.js';
 import { createApp } from '../app.js';
+import { addDaysYmd, todayYmd } from '../utils/dates.js';
 
-const TEST_DB_PATH = path.resolve(process.cwd(), 'data', 'test-e2e-novus.db');
-const TEST_UPLOADS_DIR = path.resolve(process.cwd(), 'storage', 'test-uploads');
+const ADMIN_EMAIL = 'owner@example.test';
+const ADMIN_PASSWORD = 'Chosen-Password-1';
+const TEMP_PASSWORD = 'Temporary-Password-1';
 
-function cleanupTestArtifacts() {
-  closeDb();
-  for (const suffix of ['', '-wal', '-shm']) {
-    if (fs.existsSync(`${TEST_DB_PATH}${suffix}`)) {
-      fs.rmSync(`${TEST_DB_PATH}${suffix}`, { force: true });
-    }
-  }
-  if (fs.existsSync(TEST_UPLOADS_DIR)) {
-    fs.rmSync(TEST_UPLOADS_DIR, { recursive: true, force: true });
-  }
-}
+// Always in the future, so the suite does not start failing as the calendar moves on.
+const YEAR = Number(todayYmd().slice(0, 4)) + 1;
+const dec = (day: number) => `${YEAR}-12-${String(day).padStart(2, '0')}`;
+const DECEMBER = `startDate=${YEAR}-12-01&endDate=${YEAR}-12-31`;
 
 async function startTestServer() {
-  process.env.NOVUS_DB_PATH = TEST_DB_PATH;
-  process.env.NOVUS_UPLOADS_DIR = TEST_UPLOADS_DIR;
-  const app = createApp();
-  const server = http.createServer(app);
+  const server = http.createServer(createApp());
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const addr = server.address() as { port: number };
-  const baseUrl = `http://127.0.0.1:${addr.port}`;
-  return { server, baseUrl };
+  return { server, baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
 }
 
 class HttpClient {
@@ -70,8 +60,17 @@ class HttpClient {
   }
 }
 
-test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) => {
-  cleanupTestArtifacts();
+test('Novus CRM End-to-End Suite', async (t) => {
+  // Transactions need a replica set, exactly like MongoDB Atlas provides.
+  const mongo = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
+  process.env.MONGODB_URI = mongo.getUri();
+  process.env.MONGODB_DB = 'novus_test';
+  process.env.INITIAL_ADMIN_EMAIL = ADMIN_EMAIL;
+  process.env.INITIAL_ADMIN_PASSWORD = TEMP_PASSWORD;
+  t.after(async () => {
+    await closeDb();
+    await mongo.stop();
+  });
   let serverInfo = await startTestServer();
   const admin = new HttpClient(serverInfo.baseUrl);
 
@@ -92,11 +91,23 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
     assert.equal(unauth.status, 401);
 
     const loginRes = await admin.request('POST', '/api/auth/login', {
-      email: 'superadmin@novus-crm.in',
-      password: 'Admin@123',
+      email: ADMIN_EMAIL,
+      password: TEMP_PASSWORD,
     });
     assert.equal(loginRes.status, 200);
     assert.equal(loginRes.data.user.role, 'SUPER_ADMIN');
+    assert.equal(loginRes.data.user.mustChangePassword, true);
+    assert.equal(loginRes.data.token, undefined, 'the session token must only travel in the cookie');
+
+    // The temporary password only allows choosing a new one.
+    const locked = await admin.request('GET', '/api/venues');
+    assert.equal(locked.status, 403);
+    assert.equal(locked.data.code, 'PASSWORD_CHANGE_REQUIRED');
+    const changed = await admin.request('POST', '/api/auth/change-password', {
+      currentPassword: TEMP_PASSWORD,
+      newPassword: ADMIN_PASSWORD,
+    });
+    assert.equal(changed.status, 200);
 
     const venuesRes = await admin.request('GET', '/api/venues');
     assert.equal(venuesRes.status, 200);
@@ -105,7 +116,7 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
   });
 
   await t.test('Test 1: Morning and evening venue slots work independently', async () => {
-    const date = '2026-12-20';
+    const date = dec(20);
     const rMorning = await admin.request('POST', '/api/venues/bookings', {
       venueId,
       customerName: 'Aarav Sharma',
@@ -122,7 +133,7 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
       advanceTransactionRef: 'UPI-MORNING-001',
     });
     assert.equal(rMorning.status, 201);
-    assert.match(rMorning.data.booking.bookingCode, /^VEN-2026-\d{3}$/);
+    assert.match(rMorning.data.booking.bookingCode, new RegExp(`^VEN-${YEAR}-\\d{3}$`));
     morningBookingId = rMorning.data.booking.id;
     payment1Id = rMorning.data.booking.payments[0].id;
 
@@ -159,7 +170,7 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
       primaryPhone: '9999900001',
       eventName: 'Blocked Full Day',
       eventType: 'Wedding',
-      eventDate: '2026-12-20',
+      eventDate: dec(20),
       bookingType: 'FULL_DAY',
       slot: 'FULL_DAY',
       guestCount: 400,
@@ -174,7 +185,7 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
       primaryPhone: '9876533333',
       eventName: 'Mehta Sangeet',
       eventType: 'Sangeet / Haldi',
-      eventDate: '2026-12-21',
+      eventDate: dec(21),
       bookingType: 'HALF_DAY',
       slot: 'EVENING',
       guestCount: 150,
@@ -188,7 +199,7 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
       primaryPhone: '9999900002',
       eventName: 'Should Fail',
       eventType: 'Wedding',
-      eventDate: '2026-12-21',
+      eventDate: dec(21),
       bookingType: 'FULL_DAY',
       slot: 'FULL_DAY',
       guestCount: 400,
@@ -198,7 +209,7 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
   });
 
   await t.test('Test 2: Full-day booking blocks both Morning and Evening slots', async () => {
-    const date = '2026-12-22';
+    const date = dec(22);
     const resFull = await admin.request('POST', '/api/venues/bookings', {
       venueId,
       customerName: 'Vikram Singh',
@@ -252,7 +263,7 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
   });
 
   await t.test('Test 4: Simultaneous concurrent requests cannot confirm the same slot or room', async () => {
-    const raceDate = '2026-12-24';
+    const raceDate = dec(24);
     const [r1, r2] = await Promise.all([
       admin.request('POST', '/api/venues/bookings', {
         venueId,
@@ -286,10 +297,17 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
 
   await t.test('Venue Document Upload & Retrieval works', async () => {
     const fd = new FormData();
-    fd.append('files', new Blob(['Sample contract PDF payload'], { type: 'application/pdf' }), 'contract.pdf');
+    fd.append('files', new Blob(['%PDF-1.4 sample contract'], { type: 'application/pdf' }), 'contract.pdf');
     const up = await admin.request('POST', `/api/venues/bookings/${fullDayBookingId}/documents`, fd);
     assert.equal(up.status, 201);
     assert.equal(up.data.documents.length, 1);
+    const url = up.data.documents[0].url;
+    assert.equal((await admin.request('GET', url)).status, 200);
+    assert.equal((await new HttpClient(serverInfo.baseUrl).request('GET', url)).status, 401, 'files need a sign-in');
+
+    const html = new FormData();
+    html.append('files', new Blob(['<script>alert(1)</script>'], { type: 'application/pdf' }), 'page.pdf');
+    assert.equal((await admin.request('POST', `/api/venues/bookings/${fullDayBookingId}/documents`, html)).status, 400);
   });
 
   await t.test('Test 5, 6, 7: Homestay multi-night pricing, overlap prevention, turnover policy, and simultaneous room race', async () => {
@@ -362,8 +380,8 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
     const quoteRes = await admin.request('POST', '/api/homestay/quote', {
       propertyId,
       roomIds: [room101Id, room102Id],
-      checkInDate: '2026-12-20',
-      checkOutDate: '2026-12-23',
+      checkInDate: dec(20),
+      checkOutDate: dec(23),
       additionalGuests: 1,
       extraCharges: [{ label: 'Bonfire Night', amount: 1500 }],
       discountAmount: 1000,
@@ -378,8 +396,8 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
       mobileNumber: '9876511111',
       propertyId,
       roomIds: [room101Id],
-      checkInDate: '2026-12-20',
-      checkOutDate: '2026-12-23',
+      checkInDate: dec(20),
+      checkOutDate: dec(23),
       adults: 2,
       additionalGuests: 0,
       advanceAmount: 5000,
@@ -396,8 +414,8 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
       mobileNumber: '9811111111',
       propertyId,
       roomIds: [room101Id],
-      checkInDate: '2026-12-21',
-      checkOutDate: '2026-12-24',
+      checkInDate: dec(21),
+      checkOutDate: dec(24),
       adults: 2,
     });
     assert.equal(overlap101.status, 409);
@@ -407,25 +425,25 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
       mobileNumber: '9811111112',
       propertyId,
       roomIds: [entirePropRoomId],
-      checkInDate: '2026-12-22',
-      checkOutDate: '2026-12-25',
+      checkInDate: dec(22),
+      checkOutDate: dec(25),
       adults: 6,
     });
     assert.equal(overlapEntire.status, 409);
 
-    // Test 7a: Same-day turnover enabled -> check-in on 2026-12-23 (prev check-out date) SUCCEEDS!
+    // Test 7a: Same-day turnover enabled -> check-in on Dec 23 (prev check-out date) SUCCEEDS!
     const sameDayTurnoverRes = await admin.request('POST', '/api/homestay/bookings', {
       customerName: 'Same Day Guest',
       mobileNumber: '9811111113',
       propertyId,
       roomIds: [room101Id],
-      checkInDate: '2026-12-23',
-      checkOutDate: '2026-12-25',
+      checkInDate: dec(23),
+      checkOutDate: dec(25),
       adults: 2,
     });
     assert.equal(sameDayTurnoverRes.status, 201);
 
-    // Test 7b: Disable same-day turnover on property -> check-in on 2026-12-25 BLOCKED, 2026-12-26 ALLOWED
+    // Test 7b: Disable same-day turnover on property -> check-in on Dec 25 BLOCKED, Dec 26 ALLOWED
     const updProp = await admin.request('PUT', `/api/homestay/properties/${propertyId}`, {
       allowSameDayTurnover: false,
     });
@@ -436,8 +454,8 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
       mobileNumber: '9811111114',
       propertyId,
       roomIds: [room101Id],
-      checkInDate: '2026-12-25',
-      checkOutDate: '2026-12-27',
+      checkInDate: dec(25),
+      checkOutDate: dec(27),
       adults: 2,
     });
     assert.equal(blockedTurnover.status, 409);
@@ -449,8 +467,8 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
         mobileNumber: '9822200001',
         propertyId,
         roomIds: [room102Id],
-        checkInDate: '2026-12-26',
-        checkOutDate: '2026-12-28',
+        checkInDate: dec(26),
+        checkOutDate: dec(28),
         adults: 2,
       }),
       admin.request('POST', '/api/homestay/bookings', {
@@ -458,8 +476,8 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
         mobileNumber: '9822200002',
         propertyId,
         roomIds: [room102Id],
-        checkInDate: '2026-12-27',
-        checkOutDate: '2026-12-29',
+        checkInDate: dec(27),
+        checkOutDate: dec(29),
         adults: 2,
       }),
     ]);
@@ -478,7 +496,7 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
       bookingCategory: 'VENUE',
       bookingId: morningBookingId,
       entryType: 'PAYMENT',
-      paymentDate: '2026-12-13',
+      paymentDate: todayYmd(),
       amount: 25000,
       paymentMethod: 'CARD',
       transactionRef: 'CARD-001',
@@ -494,7 +512,7 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
       bookingCategory: 'VENUE',
       bookingId: eveningBookingId,
       entryType: 'PAYMENT',
-      paymentDate: '2026-12-13',
+      paymentDate: todayYmd(),
       amount: 5000,
       paymentMethod: 'CARD',
       transactionRef: 'CARD-001',
@@ -506,7 +524,7 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
       bookingCategory: 'VENUE',
       bookingId: eveningBookingId,
       entryType: 'PAYMENT',
-      paymentDate: '2026-12-13',
+      paymentDate: todayYmd(),
       amount: 999999,
       paymentMethod: 'CASH',
     });
@@ -528,8 +546,8 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
     assert.equal(cancelRes.data.booking.netPaid, 5000);
     assert.equal(cancelRes.data.booking.balanceDue, 0);
 
-    // Evening slot on 2026-12-20 must now be available again!
-    const availAfter = await admin.request('GET', `/api/venues/${venueId}/availability?date=2026-12-20`);
+    // Evening slot on Dec 20 must now be available again!
+    const availAfter = await admin.request('GET', `/api/venues/${venueId}/availability?date=${dec(20)}`);
     assert.equal(availAfter.data.availability.evening.available, true);
 
     // Cancel homestayBooking1Id (12,000 agreed, 5,000 paid -> 0 fee, 5,000 refund) -> Room 101 released for Dec 20-23
@@ -545,7 +563,7 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
     // With 1-day turnover buffer active (sameDayTurnoverRes is 23-25), Dec 20-22 is free while Dec 20-23 waits for buffer
     const availHmsBuffer = await admin.request(
       'GET',
-      `/api/homestay/availability?propertyId=${propertyId}&checkInDate=2026-12-20&checkOutDate=2026-12-22`
+      `/api/homestay/availability?propertyId=${propertyId}&checkInDate=${dec(20)}&checkOutDate=${dec(22)}`
     );
     assert.equal(availHmsBuffer.data.rooms.find((r: { id: string }) => r.id === room101Id).available, true);
 
@@ -553,7 +571,7 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
     await admin.request('PUT', `/api/homestay/properties/${propertyId}`, { allowSameDayTurnover: true });
     const availHms = await admin.request(
       'GET',
-      `/api/homestay/availability?propertyId=${propertyId}&checkInDate=2026-12-20&checkOutDate=2026-12-23`
+      `/api/homestay/availability?propertyId=${propertyId}&checkInDate=${dec(20)}&checkOutDate=${dec(23)}`
     );
     const r101 = availHms.data.rooms.find((r: { id: string }) => r.id === room101Id);
     assert.equal(r101.available, true);
@@ -561,14 +579,14 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
     // Verify refunds appear accurately in Cancelled Bookings & Payment Collection History reports
     const cancelledRpt = await admin.request(
       'GET',
-      '/api/analytics/reports/cancelled_bookings?startDate=2026-12-01&endDate=2026-12-31'
+      `/api/analytics/reports/cancelled_bookings?${DECEMBER}`
     );
     assert.equal(cancelledRpt.status, 200);
     assert.equal(cancelledRpt.data.report.rows.length, 2);
 
     const payRpt = await admin.request(
       'GET',
-      '/api/analytics/reports/payment_collection_history?startDate=2026-12-01&endDate=2026-12-31'
+      `/api/analytics/reports/payment_collection_history?startDate=${todayYmd()}&endDate=${todayYmd()}`
     );
     assert.equal(payRpt.status, 200);
     const refundRows = payRpt.data.report.rows.filter((r: { entryType: string }) => r.entryType === 'REFUND');
@@ -576,30 +594,30 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
   });
 
   await t.test('Test 11 & 13: Editing booking updates calendar without duplicate entries & search/filters work', async () => {
-    // Reschedule Full Day booking from 2026-12-22 to 2026-12-29
+    // Reschedule Full Day booking from Dec 22 to Dec 29
     const editRes = await admin.request('PUT', `/api/venues/bookings/${fullDayBookingId}`, {
-      eventDate: '2026-12-29',
+      eventDate: dec(29),
     });
     assert.equal(editRes.status, 200);
 
-    // 2026-12-22 should now be free for Morning & Evening
-    const oldAvail = await admin.request('GET', `/api/venues/${venueId}/availability?date=2026-12-22`);
+    // Dec 22 should now be free for Morning & Evening
+    const oldAvail = await admin.request('GET', `/api/venues/${venueId}/availability?date=${dec(22)}`);
     assert.equal(oldAvail.data.availability.fullDay.available, true);
 
-    // Central calendar search for Singh should find exactly 1 entry on 2026-12-29
+    // Central calendar search for Singh should find exactly 1 entry on Dec 29
     const calRes = await admin.request(
       'GET',
-      '/api/calendar?startDate=2026-12-01&endDate=2026-12-31&filter=FULL_DAY&search=Singh'
+      `/api/calendar?${DECEMBER}&filter=FULL_DAY&search=Singh`
     );
     assert.equal(calRes.status, 200);
     assert.equal(calRes.data.events.length, 1);
-    assert.equal(calRes.data.events[0].date, '2026-12-29');
+    assert.equal(calRes.data.events[0].date, dec(29));
 
     // Test all calendar filters
     for (const flt of ['ALL', 'VENUE', 'HOMESTAY', 'HALF_DAY', 'FULL_DAY', 'MORNING', 'EVENING', 'CHECK_IN', 'CHECK_OUT']) {
       const fRes = await admin.request(
         'GET',
-        `/api/calendar?startDate=2026-12-01&endDate=2026-12-31&filter=${flt}`
+        `/api/calendar?${DECEMBER}&filter=${flt}`
       );
       assert.equal(fRes.status, 200);
     }
@@ -607,7 +625,7 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
 
   await t.test('Test 14: Expenses, Profitability Ledger & Dashboard match exact DB figures', async () => {
     const exp1 = await admin.request('POST', '/api/expenses', {
-      expenseDate: '2026-12-20',
+      expenseDate: dec(20),
       category: 'DECORATION',
       title: 'Mandap Floral Setup',
       amount: 12000,
@@ -618,7 +636,7 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
     assert.equal(exp1.status, 201);
 
     const exp2 = await admin.request('POST', '/api/expenses', {
-      expenseDate: '2026-12-21',
+      expenseDate: dec(21),
       category: 'HOUSEKEEPING',
       title: 'Deep Cleaning & Linen',
       amount: 3000,
@@ -629,7 +647,7 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
     assert.equal(exp2.status, 201);
 
     const exp3 = await admin.request('POST', '/api/expenses', {
-      expenseDate: '2026-12-21',
+      expenseDate: dec(21),
       category: 'STAFF',
       title: 'Front Desk Monthly Salary',
       amount: 10000,
@@ -640,13 +658,13 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
 
     const dash = await admin.request(
       'GET',
-      '/api/analytics/dashboard?preset=custom&startDate=2026-12-01&endDate=2026-12-31'
+      `/api/analytics/dashboard?preset=custom&${DECEMBER}`
     );
     assert.equal(dash.status, 200);
 
     const prof = await admin.request(
       'GET',
-      '/api/analytics/profitability?preset=custom&startDate=2026-12-01&endDate=2026-12-31'
+      `/api/analytics/profitability?preset=custom&${DECEMBER}`
     );
     assert.equal(prof.status, 200);
 
@@ -694,14 +712,14 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
     for (const rType of allReports) {
       const pdfRes = await admin.request(
         'GET',
-        `/api/analytics/reports/${rType}/export?format=pdf&startDate=2026-12-01&endDate=2026-12-31`
+        `/api/analytics/reports/${rType}/export?format=pdf&${DECEMBER}`
       );
       assert.equal(pdfRes.status, 200, `PDF export failed for ${rType}`);
       assert.equal((pdfRes.data as Buffer).subarray(0, 5).toString(), '%PDF-', `Invalid PDF magic for ${rType}`);
 
       const xlsxRes = await admin.request(
         'GET',
-        `/api/analytics/reports/${rType}/export?format=xlsx&startDate=2026-12-01&endDate=2026-12-31`
+        `/api/analytics/reports/${rType}/export?format=xlsx&${DECEMBER}`
       );
       assert.equal(xlsxRes.status, 200, `XLSX export failed for ${rType}`);
       const wb = new ExcelJS.Workbook();
@@ -725,6 +743,11 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
       password: 'StaffPassword123',
     });
     assert.equal(loginStaff.status, 200);
+    const ownPassword = await staffClient.request('POST', '/api/auth/change-password', {
+      currentPassword: 'StaffPassword123',
+      newPassword: 'StaffOwnPassword1',
+    });
+    assert.equal(ownPassword.status, 200);
 
     // Staff cannot view profitability or payments or export reports by default
     const profRes = await staffClient.request('GET', '/api/analytics/profitability');
@@ -738,6 +761,253 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
     assert.ok(custRes.data.customers[0].phone.includes('•'));
   });
 
+  await t.test('Staff cannot see money, change prices, or see contacts in printed documents', async () => {
+    const staff = new HttpClient(serverInfo.baseUrl);
+    await staff.request('POST', '/api/auth/login', { email: 'staff@novus-crm.in', password: 'StaffOwnPassword1' });
+
+    const dash = await staff.request('GET', '/api/analytics/dashboard');
+    assert.equal(dash.status, 200);
+    for (const key of ['netProfit', 'totalExpenses', 'totalRevenue', 'outstandingPayments']) {
+      assert.equal(dash.data.kpis[key], undefined, `${key} must be hidden from staff`);
+    }
+    assert.equal(dash.data.charts.monthlySeries.length, 0);
+
+    const detail = await staff.request('GET', `/api/venues/bookings/${morningBookingId}`);
+    assert.deepEqual(detail.data.booking.payments, []);
+    assert.ok(detail.data.booking.primaryPhone.includes('•'));
+
+    const lookup = await staff.request('GET', '/api/customers/lookup?phone=9876511111');
+    assert.equal(lookup.data.customer.name, 'Aarav Sharma');
+    assert.equal(lookup.data.customer.email, null);
+
+    const cheap = await staff.request('POST', '/api/venues/bookings', {
+      venueId,
+      customerName: 'Cheap Deal',
+      primaryPhone: '9700000001',
+      eventName: 'Underpriced',
+      eventType: 'Wedding',
+      eventDate: dec(5),
+      bookingType: 'HALF_DAY',
+      slot: 'MORNING',
+      guestCount: 10,
+      agreedAmount: 1,
+    });
+    assert.equal(cheap.status, 403);
+
+    const refund = await staff.request('POST', `/api/venues/bookings/${morningBookingId}/cancel`, {
+      refundAmount: 100,
+      cancellationReason: 'Trying a refund',
+    });
+    assert.equal(refund.status, 403);
+  });
+
+  await t.test('Repeat bookings keep saved customer details, even when a form sends blanks or masks', async () => {
+    const save = (body: object) =>
+      admin.request('POST', '/api/customers', { name: 'Meera Iyer', phone: '9700000010', ...body });
+    assert.equal((await save({ email: 'meera@example.test', address: '12 Lake Road' })).status, 201);
+    await save({ email: '', address: '', alternatePhone: '' });
+    const again = await save({ email: 'me•••@example.test', alternatePhone: '97•••••10' });
+    assert.equal(again.data.customer.email, 'meera@example.test');
+    assert.equal(again.data.customer.address, '12 Lake Road');
+    assert.equal(again.data.customer.alternatePhone, null);
+  });
+
+  let stayId = '';
+  await t.test('Extending a stay recalculates its price; unrelated edits leave it alone', async () => {
+    const book = await admin.request('POST', '/api/homestay/bookings', {
+      customerName: 'Long Stay',
+      mobileNumber: '9700000020',
+      propertyId,
+      roomIds: [room101Id],
+      checkInDate: dec(2),
+      checkOutDate: dec(4),
+      adults: 2,
+    });
+    assert.equal(book.data.booking.agreedPrice, 8000);
+    stayId = book.data.booking.id;
+    const edit = (body: object) => admin.request('PUT', `/api/homestay/bookings/${stayId}`, body);
+    const price = async (body: object) => (await edit(body)).data.booking.agreedPrice;
+
+    assert.equal(await price({ checkOutDate: dec(6) }), 16000);
+    assert.equal(await price({ agreedPrice: 15000 }), 15000);
+    assert.equal(await price({ bookingNotes: 'Late arrival' }), 15000);
+    assert.equal((await edit({ adults: 20 })).status, 400, 'capacity applies to edits too');
+  });
+
+  await t.test('Cutting a price below what was paid shows a refund due', async () => {
+    await admin.request('POST', '/api/payments', {
+      bookingCategory: 'HOMESTAY',
+      bookingId: stayId,
+      amount: 15000,
+      paymentMethod: 'CASH',
+    });
+    const cut = await admin.request('PUT', `/api/homestay/bookings/${stayId}`, { agreedPrice: 10000 });
+    assert.equal(cut.data.booking.paymentStatus, 'REFUND_DUE');
+    assert.equal(cut.data.booking.refundableAmount, 5000);
+  });
+
+  await t.test('A mistaken payment can be voided once, and its reference used again', async () => {
+    const pay = () =>
+      admin.request('POST', '/api/payments', {
+        bookingCategory: 'VENUE',
+        bookingId: fullDayBookingId,
+        amount: 1000,
+        paymentMethod: 'UPI',
+        transactionRef: 'VOID-ME-1',
+      });
+    const first = await pay();
+    assert.equal(first.status, 201);
+    const voidIt = () =>
+      admin.request('POST', `/api/payments/${first.data.payment.id}/void`, { reason: 'Entered on the wrong booking' });
+    const voided = await voidIt();
+    assert.equal(voided.status, 200);
+    assert.equal(voided.data.financials.netPaid, 35000);
+    assert.equal((await voidIt()).status, 400);
+    assert.equal((await pay()).status, 201);
+  });
+
+  await t.test('Simultaneous payments cannot take more than the balance', async () => {
+    const before = (await admin.request('GET', `/api/venues/bookings/${fullDayBookingId}`)).data.booking;
+    const pay = () =>
+      admin.request('POST', '/api/payments', {
+        bookingCategory: 'VENUE',
+        bookingId: fullDayBookingId,
+        amount: before.balanceDue,
+        paymentMethod: 'CASH',
+      });
+    const results = await Promise.all([pay(), pay(), pay()]);
+    assert.deepEqual(results.map((r) => r.status).sort(), [201, 400, 400]);
+    const after = (await admin.request('GET', `/api/venues/bookings/${fullDayBookingId}`)).data.booking;
+    assert.equal(after.netPaid, before.agreedAmount);
+  });
+
+  await t.test('No-shows follow the configured policy instead of counting as full revenue', async () => {
+    const make = async (day: number) => {
+      const r = await admin.request('POST', '/api/venues/bookings', {
+        venueId,
+        customerName: 'Absent Guest',
+        primaryPhone: '9700000030',
+        eventName: 'Nobody Came',
+        eventType: 'Birthday Party',
+        eventDate: dec(day),
+        bookingType: 'HALF_DAY',
+        slot: 'MORNING',
+        guestCount: 20,
+        agreedAmount: 40000,
+        advanceAmount: 10000,
+        advancePaymentMethod: 'CASH',
+      });
+      return admin.request('POST', `/api/venues/bookings/${r.data.booking.id}/status`, { status: 'NO_SHOW' });
+    };
+    const advanceOnly = (await make(7)).data.booking;
+    assert.equal(advanceOnly.effectiveRevenue, 10000);
+    assert.equal(advanceOnly.balanceDue, 0);
+
+    const policy = await admin.request('PUT', '/api/settings/noShowPolicy', { charge: 'FIXED_FEE', fixedFee: 15000 });
+    assert.equal(policy.status, 200, JSON.stringify(policy.data));
+    const fixed = (await make(8)).data.booking;
+    assert.equal(fixed.effectiveRevenue, 15000);
+    assert.equal(fixed.balanceDue, 5000);
+  });
+
+  await t.test('GST is stored on new bookings and printed on the confirmation', async () => {
+    const tax = await admin.request('PUT', '/api/settings/tax', { enabled: true, venueRatePct: 18, homestayRatePct: 12 });
+    assert.equal(tax.status, 200, JSON.stringify(tax.data));
+    const book = await admin.request('POST', '/api/homestay/bookings', {
+      customerName: 'Tax Guest',
+      mobileNumber: '9700000040',
+      propertyId,
+      roomIds: [room102Id],
+      checkInDate: dec(2),
+      checkOutDate: dec(3),
+      adults: 1,
+    });
+    assert.equal(book.data.booking.gstRate, 12);
+    const pdf = await admin.request('GET', `/api/homestay/bookings/${book.data.booking.id}/confirmation.pdf`);
+    assert.equal(pdf.status, 200);
+    const old = await admin.request('GET', `/api/venues/bookings/${morningBookingId}`);
+    assert.equal(old.data.booking.gstRate, 0, 'existing bookings keep the tax they were made with');
+  });
+
+  await t.test('Capacity, past dates and invalid input are rejected clearly', async () => {
+    const venue = (body: object) =>
+      admin.request('POST', '/api/venues/bookings', {
+        venueId,
+        customerName: 'Check Guest',
+        primaryPhone: '9700000050',
+        eventName: 'Check Event',
+        eventType: 'Wedding',
+        eventDate: dec(10),
+        bookingType: 'HALF_DAY',
+        slot: 'MORNING',
+        guestCount: 10,
+        agreedAmount: 1000,
+        ...body,
+      });
+    assert.equal((await venue({ guestCount: 99999 })).status, 400);
+    const past = addDaysYmd(todayYmd(), -5);
+    assert.equal((await venue({ eventDate: past })).data.code, 'PAST_DATE');
+    assert.equal((await venue({ eventDate: past, allowPastDate: true })).status, 201);
+    assert.equal((await venue({ eventDate: `${YEAR}-02-31` })).status, 400);
+
+    // This used to crash the whole server.
+    const bad = await admin.request('GET', '/api/analytics/reports/expenses/export?startDate=%0Abad&endDate=x');
+    assert.equal(bad.status, 400);
+    assert.equal((await admin.request('GET', '/api/health')).status, 200);
+  });
+
+  await t.test('"Entire Property" is not counted as an extra room', async () => {
+    const r = await admin.request('GET', `/api/analytics/reports/homestay_occupancy?${DECEMBER}&propertyId=${propertyId}`);
+    assert.equal(r.data.report.rows[0].activeRooms, 2);
+  });
+
+  await t.test('A manager cannot raise their own access', async () => {
+    const perms = (await admin.request('GET', '/api/settings')).data.settings.rolePermissions;
+    perms.BOOKING_MANAGER = { ...perms.BOOKING_MANAGER, manageSettings: true, manageStaff: true };
+    assert.equal((await admin.request('PUT', '/api/settings/rolePermissions', perms)).status, 200);
+    await admin.request('POST', '/api/staff/users', {
+      name: 'Booking Manager',
+      email: 'manager@novus-crm.in',
+      role: 'BOOKING_MANAGER',
+      password: 'ManagerPassword1',
+    });
+    const manager = new HttpClient(serverInfo.baseUrl);
+    await manager.request('POST', '/api/auth/login', { email: 'manager@novus-crm.in', password: 'ManagerPassword1' });
+    await manager.request('POST', '/api/auth/change-password', {
+      currentPassword: 'ManagerPassword1',
+      newPassword: 'ManagerPassword2',
+    });
+    assert.equal((await manager.request('PUT', '/api/settings/rolePermissions', perms)).status, 403);
+    const promote = await manager.request('POST', '/api/staff/users', {
+      name: 'New Admin',
+      email: 'sneaky@novus-crm.in',
+      role: 'ADMINISTRATOR',
+      password: 'SneakyPassword1',
+    });
+    assert.equal(promote.status, 403);
+  });
+
+  await t.test('Repeated wrong passwords are blocked', async () => {
+    const guesser = new HttpClient(serverInfo.baseUrl);
+    const statuses: number[] = [];
+    for (let i = 0; i < 7; i++) {
+      const r = await guesser.request('POST', '/api/auth/login', { email: 'staff@novus-crm.in', password: `guess-${i}` });
+      statuses.push(r.status);
+    }
+    assert.deepEqual(statuses, [401, 401, 401, 401, 401, 429, 429]);
+  });
+
+  await t.test('Stored totals always match the payment ledger', async () => {
+    const db = await getDb();
+    const payments = await db.payments.many({ is_voided: false });
+    for (const b of [...(await db.venue_bookings.many()), ...(await db.homestay_bookings.many())]) {
+      const sum = (type: string) =>
+        payments.filter((p) => p.booking_id === b.id && p.entry_type === type).reduce((n, p) => n + p.amount, 0);
+      assert.equal(b.total_paid, sum('PAYMENT'), b.booking_code);
+      assert.equal(b.total_refunded, sum('REFUND'), b.booking_code);
+    }
+  });
+
   await t.test('Test 15: Persistence across logout, server restart, and re-login', async () => {
     await admin.request('POST', '/api/auth/logout');
     const afterLogout = await admin.request('GET', '/api/auth/me');
@@ -745,13 +1015,14 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
 
     // Simulate complete server restart
     await new Promise<void>((resolve) => serverInfo.server.close(() => resolve()));
-    closeDb();
+    await closeDb();
+    resetReadyState();
     serverInfo = await startTestServer();
 
     const admin2 = new HttpClient(serverInfo.baseUrl);
     const relogin = await admin2.request('POST', '/api/auth/login', {
-      email: 'superadmin@novus-crm.in',
-      password: 'Admin@123',
+      email: ADMIN_EMAIL,
+      password: ADMIN_PASSWORD,
     });
     assert.equal(relogin.status, 200);
 
@@ -765,5 +1036,4 @@ test('Novus CRM Phase 12 Critical Verification & End-to-End Suite', async (t) =>
   });
 
   await new Promise<void>((resolve) => serverInfo.server.close(() => resolve()));
-  cleanupTestArtifacts();
 });

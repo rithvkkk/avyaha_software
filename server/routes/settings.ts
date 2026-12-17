@@ -2,36 +2,27 @@ import { Router } from 'express';
 import { SystemSettings } from '../../shared/types.js';
 import { getDb } from '../db/connection.js';
 import { authenticateSession, requirePermission } from '../middleware/auth.js';
-import { logActivity } from '../services/audit.js';
-import { getSystemSettings, updateSystemSettingsSection } from '../services/settings.js';
+import { actorOf, logActivity } from '../services/audit.js';
+import { getSystemSettings, SETTINGS_SCHEMAS, updateSystemSettingsSection } from '../services/settings.js';
+import { HttpError, param, parseBody } from '../utils/http.js';
 
 export const settingsRouter = Router();
 settingsRouter.use(authenticateSession);
 
-settingsRouter.get('/', (_req, res) => {
-  const db = getDb();
-  res.json({ settings: getSystemSettings(db) });
+settingsRouter.get('/', async (_req, res) => {
+  res.json({ settings: await getSystemSettings(await getDb()) });
 });
 
-settingsRouter.put('/:section', requirePermission('manageSettings'), (req, res) => {
-  const section = req.params.section as keyof SystemSettings;
-  if (!['business', 'venueSlots', 'homestayPolicy', 'bookingPrefixes', 'rolePermissions'].includes(section)) {
-    res.status(400).json({ error: 'Invalid settings section' });
-    return;
+settingsRouter.put('/:section', requirePermission('manageSettings'), async (req, res) => {
+  const section = param(req, 'section') as keyof SystemSettings;
+  if (!Object.hasOwn(SETTINGS_SCHEMAS, section)) throw new HttpError(400, 'Invalid settings section');
+  // Otherwise anyone with settings access could give their own role every permission.
+  if (section === 'rolePermissions' && !['SUPER_ADMIN', 'ADMINISTRATOR'].includes(req.user!.role)) {
+    throw new HttpError(403, 'Only administrators can change role permissions');
   }
-
-  const db = getDb();
-  const updated = updateSystemSettingsSection(db, section, req.body, req.user!.id);
-
-  logActivity(
-    db,
-    { id: req.user!.id, name: req.user!.name, role: req.user!.role },
-    'SETTINGS_UPDATE',
-    'SETTINGS',
-    section,
-    section,
-    `Updated system settings section: ${section}`
-  );
-
-  res.json({ settings: updated });
+  const value = parseBody(SETTINGS_SCHEMAS[section], req.body) as object;
+  const db = await getDb();
+  const settings = await updateSystemSettingsSection(db, section, value, req.user!.id);
+  await logActivity(db, actorOf(req), 'SETTINGS_UPDATE', 'SETTINGS', section, section, `Updated system settings section: ${section}`);
+  res.json({ settings });
 });

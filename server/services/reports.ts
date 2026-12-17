@@ -1,9 +1,18 @@
-import { DatabaseSync } from 'node:sqlite';
 import { EXPENSE_CATEGORY_LABELS, ExpenseCategory, PAYMENT_METHOD_LABELS, PaymentMethod, ReportType } from '../../shared/types.js';
-import { addDaysYmd, diffDaysYmd, eachDateInclusiveYmd, formatInr, nowIso, todayYmd } from '../utils/dates.js';
-import { computeBookingFinancials, getPaymentTotalsForBooking, roundMoney } from './finance.js';
-import { getOccupiedRoomIdsOnDate, getProfitabilityAnalytics } from './analytics.js';
+import { dateRange, Db, Row, where } from '../db/connection.js';
 import { maskEmail, maskPhone } from '../utils/crypto.js';
+import { addDaysYmd, diffDaysYmd, eachDateInclusiveYmd, formatInr, isValidYmd, nowIso, todayYmd } from '../utils/dates.js';
+import { HttpError } from '../utils/http.js';
+import {
+  bookingsWithBalance,
+  countableRooms,
+  getProfitabilityAnalytics,
+  isRoomOccupied,
+  staysBetween,
+} from './analytics.js';
+import { FINANCIAL_FIELDS, spendTotals } from './customers.js';
+import { bookingFinancials, roundMoney, sumMoney } from './finance.js';
+import { withNames } from './lookups.js';
 
 export interface ReportPayload {
   reportType: ReportType;
@@ -15,8 +24,8 @@ export interface ReportPayload {
   rows: Array<Record<string, string | number>>;
 }
 
-export function buildReportData(
-  db: DatabaseSync,
+export async function buildReportData(
+  db: Db,
   reportType: ReportType,
   params: {
     startDate: string;
@@ -25,10 +34,12 @@ export function buildReportData(
     venueId?: string;
     canViewContact?: boolean;
   }
-): ReportPayload {
+): Promise<ReportPayload> {
   const { startDate, endDate, propertyId, venueId } = params;
   const canViewContact = params.canViewContact !== false;
   const generatedAt = nowIso();
+  const within = dateRange(startDate, endDate);
+  const phone = (value: string) => (canViewContact ? value : maskPhone(value));
 
   switch (reportType) {
     case 'daily_bookings':
@@ -39,84 +50,35 @@ export function buildReportData(
         weekly_bookings: 'Weekly Bookings Report',
         monthly_bookings: 'Monthly Bookings Report',
       };
-      const vbs = db
-        .prepare(
-          `SELECT vb.*, v.name as venue_name
-           FROM venue_bookings vb
-           JOIN venues v ON v.id = vb.venue_id
-           WHERE vb.event_date BETWEEN ? AND ?
-             ${venueId ? 'AND vb.venue_id = ?' : ''}
-           ORDER BY vb.event_date ASC`
-        )
-        .all(...(venueId ? [startDate, endDate, venueId] : [startDate, endDate])) as Array<Record<string, unknown>>;
-
-      const hbs = db
-        .prepare(
-          `SELECT hb.*, p.name as property_name
-           FROM homestay_bookings hb
-           JOIN properties p ON p.id = hb.property_id
-           WHERE hb.check_in_date BETWEEN ? AND ?
-             ${propertyId ? 'AND hb.property_id = ?' : ''}
-           ORDER BY hb.check_in_date ASC`
-        )
-        .all(...(propertyId ? [startDate, endDate, propertyId] : [startDate, endDate])) as Array<Record<string, unknown>>;
-
-      const rows: Array<Record<string, string | number>> = [];
-      let totalValue = 0;
-      let totalPaid = 0;
-      let totalBal = 0;
-
-      for (const vb of vbs) {
-        const totals = getPaymentTotalsForBooking(db, 'VENUE', String(vb.id));
-        const fin = computeBookingFinancials({
-          agreedAmount: Number(vb.agreed_amount),
-          bookingStatus: String(vb.booking_status),
-          cancellationFee: Number(vb.cancellation_fee || 0),
-          totalPaid: totals.totalPaid,
-          totalRefunded: totals.totalRefunded,
-        });
-        totalValue = roundMoney(totalValue + fin.effectiveRevenue);
-        totalPaid = roundMoney(totalPaid + fin.netPaid);
-        totalBal = roundMoney(totalBal + fin.balanceDue);
-        rows.push({
-          bookingCode: String(vb.booking_code),
-          category: 'Venue',
-          asset: String(vb.venue_name),
-          customer: String(vb.customer_name),
-          contact: canViewContact ? String(vb.primary_phone) : maskPhone(String(vb.primary_phone)),
-          dates: `${vb.event_date} (${vb.slot})`,
-          status: String(vb.booking_status),
+      const [venue, homestay] = await Promise.all([
+        db.venue_bookings
+          .many(where({ event_date: within, venue_id: venueId }), { sort: { event_date: 1 } })
+          .then((r) => withNames(db, r)),
+        db.homestay_bookings
+          .many(where({ check_in_date: within, property_id: propertyId }), { sort: { check_in_date: 1 } })
+          .then((r) => withNames(db, r)),
+      ]);
+      const row = (b: Row, category: string, asset: string, contact: string, dates: string) => {
+        const fin = bookingFinancials(b);
+        return {
+          bookingCode: b.booking_code,
+          category,
+          asset,
+          customer: b.customer_name,
+          contact: phone(contact),
+          dates,
+          status: b.booking_status,
           amount: fin.effectiveRevenue,
           paid: fin.netPaid,
           balance: fin.balanceDue,
-        });
-      }
-
-      for (const hb of hbs) {
-        const totals = getPaymentTotalsForBooking(db, 'HOMESTAY', String(hb.id));
-        const fin = computeBookingFinancials({
-          agreedAmount: Number(hb.agreed_price),
-          bookingStatus: String(hb.booking_status),
-          cancellationFee: Number(hb.cancellation_fee || 0),
-          totalPaid: totals.totalPaid,
-          totalRefunded: totals.totalRefunded,
-        });
-        totalValue = roundMoney(totalValue + fin.effectiveRevenue);
-        totalPaid = roundMoney(totalPaid + fin.netPaid);
-        totalBal = roundMoney(totalBal + fin.balanceDue);
-        rows.push({
-          bookingCode: String(hb.booking_code),
-          category: 'Homestay',
-          asset: String(hb.property_name),
-          customer: String(hb.customer_name),
-          contact: canViewContact ? String(hb.mobile_number) : maskPhone(String(hb.mobile_number)),
-          dates: `${hb.check_in_date} -> ${hb.check_out_date} (${hb.nights}N)`,
-          status: String(hb.booking_status),
-          amount: fin.effectiveRevenue,
-          paid: fin.netPaid,
-          balance: fin.balanceDue,
-        });
-      }
+        };
+      };
+      const rows = [
+        ...venue.map((b) => row(b, 'Venue', b.venue_name, b.primary_phone, `${b.event_date} (${b.slot})`)),
+        ...homestay.map((b) =>
+          row(b, 'Homestay', b.property_name, b.mobile_number, `${b.check_in_date} -> ${b.check_out_date} (${b.nights}N)`)
+        ),
+      ];
 
       return {
         reportType,
@@ -125,9 +87,9 @@ export function buildReportData(
         generatedAt,
         summary: [
           { label: 'Total Bookings', value: String(rows.length) },
-          { label: 'Effective Booking Value', value: formatInr(totalValue) },
-          { label: 'Net Paid', value: formatInr(totalPaid) },
-          { label: 'Balance Due', value: formatInr(totalBal) },
+          { label: 'Effective Booking Value', value: formatInr(sumMoney(rows, (r) => r.amount)) },
+          { label: 'Net Paid', value: formatInr(sumMoney(rows, (r) => r.paid)) },
+          { label: 'Balance Due', value: formatInr(sumMoney(rows, (r) => r.balance)) },
         ],
         columns: [
           { key: 'bookingCode', label: 'Booking ID' },
@@ -147,40 +109,25 @@ export function buildReportData(
 
     case 'venue_half_vs_full': {
       const days = Math.max(1, diffDaysYmd(startDate, endDate) + 1);
-      const venues = db
-        .prepare(`SELECT id, name FROM venues ${venueId ? 'WHERE id = ?' : ''} ORDER BY name ASC`)
-        .all(...(venueId ? [venueId] : [])) as Array<{ id: string; name: string }>;
+      const [venues, bookings] = await Promise.all([
+        db.venues.many(where({ _id: venueId }), { sort: { name: 1 } }),
+        db.venue_bookings.many({ event_date: within, booking_status: { $ne: 'CANCELLED' } }),
+      ]);
+      const revenue = (list: Row[]) => sumMoney(list, (b) => bookingFinancials(b).effectiveRevenue);
 
       const rows = venues.map((v) => {
-        const stats = db
-          .prepare(
-            `SELECT
-               SUM(CASE WHEN booking_type = 'HALF_DAY' AND booking_status != 'CANCELLED' THEN 1 ELSE 0 END) as half_cnt,
-               SUM(CASE WHEN booking_type = 'FULL_DAY' AND booking_status != 'CANCELLED' THEN 1 ELSE 0 END) as full_cnt,
-               COALESCE(SUM(CASE WHEN booking_type = 'HALF_DAY' AND booking_status != 'CANCELLED' THEN agreed_amount ELSE 0 END), 0) as half_rev,
-               COALESCE(SUM(CASE WHEN booking_type = 'FULL_DAY' AND booking_status != 'CANCELLED' THEN agreed_amount ELSE 0 END), 0) as full_rev
-             FROM venue_bookings
-             WHERE venue_id = ? AND event_date BETWEEN ? AND ?`
-          )
-          .get(v.id, startDate, endDate) as {
-          half_cnt: number;
-          full_cnt: number;
-          half_rev: number;
-          full_rev: number;
-        };
-        const halfCnt = stats?.half_cnt ?? 0;
-        const fullCnt = stats?.full_cnt ?? 0;
-        const occupiedSlots = halfCnt + fullCnt * 2;
+        const half = bookings.filter((b) => b.venue_id === v.id && b.booking_type === 'HALF_DAY');
+        const full = bookings.filter((b) => b.venue_id === v.id && b.booking_type === 'FULL_DAY');
         const totalSlots = days * 2;
         return {
           venueName: v.name,
           totalAvailableSlots: totalSlots,
-          halfDayBookings: halfCnt,
-          fullDayBookings: fullCnt,
-          utilizationPct: `${Math.min(100, Math.round((occupiedSlots / totalSlots) * 1000) / 10)}%`,
-          halfDayRevenue: roundMoney(stats?.half_rev ?? 0),
-          fullDayRevenue: roundMoney(stats?.full_rev ?? 0),
-          totalRevenue: roundMoney((stats?.half_rev ?? 0) + (stats?.full_rev ?? 0)),
+          halfDayBookings: half.length,
+          fullDayBookings: full.length,
+          utilizationPct: `${Math.min(100, Math.round(((half.length + full.length * 2) / totalSlots) * 1000) / 10)}%`,
+          halfDayRevenue: revenue(half),
+          fullDayRevenue: revenue(full),
+          totalRevenue: revenue([...half, ...full]),
         };
       });
 
@@ -211,47 +158,26 @@ export function buildReportData(
 
     case 'venue_morning_vs_evening': {
       const days = Math.max(1, diffDaysYmd(startDate, endDate) + 1);
-      const venues = db
-        .prepare(`SELECT id, name FROM venues ${venueId ? 'WHERE id = ?' : ''} ORDER BY name ASC`)
-        .all(...(venueId ? [venueId] : [])) as Array<{ id: string; name: string }>;
+      const [venues, bookings] = await Promise.all([
+        db.venues.many(where({ _id: venueId }), { sort: { name: 1 } }),
+        db.venue_bookings.many({ event_date: within, booking_status: { $ne: 'CANCELLED' } }),
+      ]);
+      const revenue = (list: Row[]) => sumMoney(list, (b) => bookingFinancials(b).effectiveRevenue);
 
+      const pct = (used: number) => `${Math.min(100, Math.round((used / days) * 1000) / 10)}%`;
       const rows = venues.map((v) => {
-        const bks = db
-          .prepare(
-            `SELECT slot, agreed_amount
-             FROM venue_bookings
-             WHERE venue_id = ? AND event_date BETWEEN ? AND ? AND booking_status != 'CANCELLED'`
-          )
-          .all(v.id, startDate, endDate) as Array<{ slot: string; agreed_amount: number }>;
-
-        let morningOnly = 0;
-        let eveningOnly = 0;
-        let fullDay = 0;
-        let morningRev = 0;
-        let eveningRev = 0;
-        let fullDayRev = 0;
-        for (const b of bks) {
-          if (b.slot === 'MORNING') {
-            morningOnly++;
-            morningRev = roundMoney(morningRev + b.agreed_amount);
-          } else if (b.slot === 'EVENING') {
-            eveningOnly++;
-            eveningRev = roundMoney(eveningRev + b.agreed_amount);
-          } else {
-            fullDay++;
-            fullDayRev = roundMoney(fullDayRev + b.agreed_amount);
-          }
-        }
+        const inSlot = (slot: string) => bookings.filter((b) => b.venue_id === v.id && b.slot === slot);
+        const [morning, evening, full] = [inSlot('MORNING'), inSlot('EVENING'), inSlot('FULL_DAY')];
         return {
           venueName: v.name,
           daysInRange: days,
-          morningOccupied: morningOnly + fullDay,
-          eveningOccupied: eveningOnly + fullDay,
-          morningUtilPct: `${Math.min(100, Math.round(((morningOnly + fullDay) / days) * 1000) / 10)}%`,
-          eveningUtilPct: `${Math.min(100, Math.round(((eveningOnly + fullDay) / days) * 1000) / 10)}%`,
-          morningRevenue: morningRev,
-          eveningRevenue: eveningRev,
-          fullDayRevenue: fullDayRev,
+          morningOccupied: morning.length + full.length,
+          eveningOccupied: evening.length + full.length,
+          morningUtilPct: pct(morning.length + full.length),
+          eveningUtilPct: pct(evening.length + full.length),
+          morningRevenue: revenue(morning),
+          eveningRevenue: revenue(evening),
+          fullDayRevenue: revenue(full),
         };
       });
 
@@ -282,36 +208,24 @@ export function buildReportData(
     }
 
     case 'homestay_occupancy': {
-      const properties = db
-        .prepare(`SELECT id, name FROM properties ${propertyId ? 'WHERE id = ?' : ''} ORDER BY name ASC`)
-        .all(...(propertyId ? [propertyId] : [])) as Array<{ id: string; name: string }>;
-
+      const [properties, allRooms, stays] = await Promise.all([
+        db.properties.many(where({ _id: propertyId }), { sort: { name: 1 } }),
+        db.rooms.many({ status: { $ne: 'INACTIVE' } }),
+        staysBetween(db, startDate, endDate),
+      ]);
       const dates = eachDateInclusiveYmd(startDate, endDate);
+      const rooms = countableRooms(allRooms);
       const rows = properties.map((p) => {
-        const propRooms = db
-          .prepare(`SELECT id FROM rooms WHERE property_id = ? AND status != 'INACTIVE'`)
-          .all(p.id) as Array<{ id: string }>;
-        const roomSet = new Set(propRooms.map((r) => r.id));
-        const totalRoomNights = roomSet.size * dates.length;
-        let occupiedRoomNights = 0;
-
-        for (const d of dates) {
-          const occ = getOccupiedRoomIdsOnDate(db, d);
-          for (const rid of roomSet) {
-            if (occ.has(rid)) occupiedRoomNights++;
-          }
-        }
-
-        const occupancyPct =
-          totalRoomNights > 0 ? Math.round((occupiedRoomNights / totalRoomNights) * 1000) / 10 : 0;
-
+        const own = rooms.filter((r) => r.property_id === p.id);
+        const available = own.length * dates.length;
+        const occupied = own.reduce((n, r) => n + dates.filter((d) => isRoomOccupied(r, d, stays)).length, 0);
         return {
           propertyName: p.name,
-          activeRooms: roomSet.size,
+          activeRooms: own.length,
           days: dates.length,
-          availableRoomNights: totalRoomNights,
-          occupiedRoomNights,
-          occupancyPct: `${occupancyPct}%`,
+          availableRoomNights: available,
+          occupiedRoomNights: occupied,
+          occupancyPct: `${available > 0 ? Math.round((occupied / available) * 1000) / 10 : 0}%`,
         };
       });
 
@@ -344,45 +258,26 @@ export function buildReportData(
     }
 
     case 'room_wise_revenue': {
-      const rooms = db
-        .prepare(
-          `SELECT r.id, r.room_number, r.category_name, r.price_per_night, p.name as property_name
-           FROM rooms r
-           JOIN properties p ON p.id = r.property_id
-           ${propertyId ? 'WHERE r.property_id = ?' : ''}
-           ORDER BY p.name ASC, r.room_number ASC`
-        )
-        .all(...(propertyId ? [propertyId] : [])) as Array<{
-        id: string;
-        room_number: string;
-        category_name: string;
-        price_per_night: number;
-        property_name: string;
-      }>;
-
-      const rows = rooms.map((r) => {
-        const stats = db
-          .prepare(
-            `SELECT COUNT(DISTINCT hb.id) as bookings_cnt,
-                    COALESCE(SUM(hb.nights), 0) as nights_cnt,
-                    COALESCE(SUM(hbr.subtotal), 0) as room_rev
-             FROM homestay_booking_rooms hbr
-             JOIN homestay_bookings hb ON hb.id = hbr.homestay_booking_id
-             WHERE hbr.room_id = ?
-               AND hb.check_in_date BETWEEN ? AND ?
-               AND hb.booking_status != 'CANCELLED'`
-          )
-          .get(r.id, startDate, endDate) as { bookings_cnt: number; nights_cnt: number; room_rev: number };
-        return {
-          propertyName: r.property_name,
-          roomNumber: r.room_number,
-          category: r.category_name,
-          baseRate: roundMoney(r.price_per_night),
-          bookingsCount: stats?.bookings_cnt ?? 0,
-          nightsSold: stats?.nights_cnt ?? 0,
-          revenue: roundMoney(stats?.room_rev ?? 0),
-        };
-      });
+      const [rooms, bookings] = await Promise.all([
+        db.rooms.many(where({ property_id: propertyId }), { sort: { room_number: 1 } }).then((r) => withNames(db, r)),
+        db.homestay_bookings.many({ check_in_date: within, booking_status: { $nin: ['CANCELLED', 'NO_SHOW'] } }),
+      ]);
+      const rows = rooms
+        .sort((x, y) => String(x.property_name).localeCompare(String(y.property_name)))
+        .map((r) => {
+          const own = bookings.flatMap((b) =>
+            (b.rooms as Row[]).filter((x) => x.room_id === r.id).map((x) => ({ nights: b.nights, subtotal: x.subtotal }))
+          );
+          return {
+            propertyName: r.property_name,
+            roomNumber: r.room_number,
+            category: r.category_name,
+            baseRate: roundMoney(r.price_per_night),
+            bookingsCount: own.length,
+            nightsSold: own.reduce((n, b) => n + b.nights, 0),
+            revenue: sumMoney(own, (b) => b.subtotal),
+          };
+        });
 
       return {
         reportType,
@@ -408,7 +303,7 @@ export function buildReportData(
     }
 
     case 'property_wise_revenue': {
-      const prof = getProfitabilityAnalytics(db, { startDate, endDate, label: `${startDate} to ${endDate}` });
+      const prof = await getProfitabilityAnalytics(db, { startDate, endDate, label: `${startDate} to ${endDate}` });
       const rows = prof.properties.map((p) => ({
         propertyName: p.propertyName,
         status: p.status,
@@ -445,62 +340,28 @@ export function buildReportData(
     }
 
     case 'customer_booking_history': {
-      const customers = db.prepare('SELECT * FROM customers ORDER BY name ASC').all() as Array<{
-        id: string;
-        name: string;
-        phone: string;
-        email: string | null;
-      }>;
-      const rows: Array<Record<string, string | number>> = [];
-      for (const c of customers) {
-        const vbs = db
-          .prepare('SELECT id, agreed_amount, booking_status, cancellation_fee FROM venue_bookings WHERE customer_id = ?')
-          .all(c.id) as Array<{ id: string; agreed_amount: number; booking_status: string; cancellation_fee: number }>;
-        const hbs = db
-          .prepare('SELECT id, agreed_price, booking_status, cancellation_fee FROM homestay_bookings WHERE customer_id = ?')
-          .all(c.id) as Array<{ id: string; agreed_price: number; booking_status: string; cancellation_fee: number }>;
-
-        let totalBilled = 0;
-        let totalPaid = 0;
-        let balance = 0;
-        for (const vb of vbs) {
-          const totals = getPaymentTotalsForBooking(db, 'VENUE', vb.id);
-          const fin = computeBookingFinancials({
-            agreedAmount: vb.agreed_amount,
-            bookingStatus: vb.booking_status,
-            cancellationFee: vb.cancellation_fee,
-            totalPaid: totals.totalPaid,
-            totalRefunded: totals.totalRefunded,
-          });
-          totalBilled += fin.effectiveRevenue;
-          totalPaid += fin.netPaid;
-          balance += fin.balanceDue;
-        }
-        for (const hb of hbs) {
-          const totals = getPaymentTotalsForBooking(db, 'HOMESTAY', hb.id);
-          const fin = computeBookingFinancials({
-            agreedAmount: hb.agreed_price,
-            bookingStatus: hb.booking_status,
-            cancellationFee: hb.cancellation_fee,
-            totalPaid: totals.totalPaid,
-            totalRefunded: totals.totalRefunded,
-          });
-          totalBilled += fin.effectiveRevenue;
-          totalPaid += fin.netPaid;
-          balance += fin.balanceDue;
-        }
-
-        rows.push({
+      const [customers, venue, homestay] = await Promise.all([
+        db.customers.many({}, { sort: { name: 1 } }),
+        db.venue_bookings.many({}, { project: FINANCIAL_FIELDS }),
+        db.homestay_bookings.many({}, { project: FINANCIAL_FIELDS }),
+      ]);
+      const venueBy = Map.groupBy(venue, (b) => b.customer_id);
+      const homestayBy = Map.groupBy(homestay, (b) => b.customer_id);
+      const rows = customers.map((c) => {
+        const v = venueBy.get(c.id) ?? [];
+        const h = homestayBy.get(c.id) ?? [];
+        const totals = spendTotals([...v, ...h]);
+        return {
           name: c.name,
-          phone: canViewContact ? c.phone : maskPhone(c.phone),
-          email: canViewContact ? (c.email || '-') : maskEmail(c.email),
-          venueBookings: vbs.length,
-          homestayBookings: hbs.length,
-          totalBilled: roundMoney(totalBilled),
-          totalPaid: roundMoney(totalPaid),
-          outstanding: roundMoney(balance),
-        });
-      }
+          phone: phone(c.phone),
+          email: canViewContact ? c.email || '-' : maskEmail(c.email),
+          venueBookings: v.length,
+          homestayBookings: h.length,
+          totalBilled: totals.totalBilled,
+          totalPaid: totals.totalSpent,
+          outstanding: totals.outstandingBalance,
+        };
+      });
 
       return {
         reportType,
@@ -528,64 +389,22 @@ export function buildReportData(
     }
 
     case 'outstanding_payments': {
-      const rows: Array<Record<string, string | number>> = [];
-      const vbs = db
-        .prepare(
-          `SELECT vb.*, v.name as venue_name FROM venue_bookings vb JOIN venues v ON v.id = vb.venue_id ORDER BY vb.event_date ASC`
-        )
-        .all() as Array<Record<string, unknown>>;
-      for (const vb of vbs) {
-        const totals = getPaymentTotalsForBooking(db, 'VENUE', String(vb.id));
-        const fin = computeBookingFinancials({
-          agreedAmount: Number(vb.agreed_amount),
-          bookingStatus: String(vb.booking_status),
-          cancellationFee: Number(vb.cancellation_fee || 0),
-          totalPaid: totals.totalPaid,
-          totalRefunded: totals.totalRefunded,
-        });
-        if (fin.balanceDue > 0.01) {
-          rows.push({
-            bookingCode: String(vb.booking_code),
-            category: 'Venue',
-            asset: String(vb.venue_name),
-            customer: String(vb.customer_name),
-            mobile: canViewContact ? String(vb.primary_phone) : maskPhone(String(vb.primary_phone)),
-            dueDate: String(vb.payment_due_date || vb.event_date),
-            totalAmount: fin.effectiveRevenue,
-            netPaid: fin.netPaid,
-            balanceDue: fin.balanceDue,
-          });
-        }
-      }
-
-      const hbs = db
-        .prepare(
-          `SELECT hb.*, p.name as property_name FROM homestay_bookings hb JOIN properties p ON p.id = hb.property_id ORDER BY hb.check_in_date ASC`
-        )
-        .all() as Array<Record<string, unknown>>;
-      for (const hb of hbs) {
-        const totals = getPaymentTotalsForBooking(db, 'HOMESTAY', String(hb.id));
-        const fin = computeBookingFinancials({
-          agreedAmount: Number(hb.agreed_price),
-          bookingStatus: String(hb.booking_status),
-          cancellationFee: Number(hb.cancellation_fee || 0),
-          totalPaid: totals.totalPaid,
-          totalRefunded: totals.totalRefunded,
-        });
-        if (fin.balanceDue > 0.01) {
-          rows.push({
-            bookingCode: String(hb.booking_code),
-            category: 'Homestay',
-            asset: String(hb.property_name),
-            customer: String(hb.customer_name),
-            mobile: canViewContact ? String(hb.mobile_number) : maskPhone(String(hb.mobile_number)),
-            dueDate: String(hb.payment_due_date || hb.check_in_date),
-            totalAmount: fin.effectiveRevenue,
-            netPaid: fin.netPaid,
-            balanceDue: fin.balanceDue,
-          });
-        }
-      }
+      const owing = await bookingsWithBalance(db);
+      const named = await withNames(db, [...owing.venue, ...owing.homestay]);
+      const rows = named.map((b) => {
+        const fin = bookingFinancials(b);
+        return {
+          bookingCode: b.booking_code,
+          category: b.event_date ? 'Venue' : 'Homestay',
+          asset: b.venue_name ?? b.property_name,
+          customer: b.customer_name,
+          mobile: phone(b.primary_phone ?? b.mobile_number),
+          dueDate: b.payment_due_date || b.event_date || b.check_in_date,
+          totalAmount: fin.effectiveRevenue,
+          netPaid: fin.netPaid,
+          balanceDue: fin.balanceDue,
+        };
+      });
 
       return {
         reportType,
@@ -612,23 +431,10 @@ export function buildReportData(
     }
 
     case 'payment_collection_history': {
-      const payments = db
-        .prepare(
-          `SELECT * FROM payments
-           WHERE payment_date BETWEEN ? AND ? AND is_voided = 0
-           ORDER BY payment_date DESC, created_at DESC`
-        )
-        .all(startDate, endDate) as Array<{
-        receipt_number: string;
-        payment_date: string;
-        booking_code: string;
-        booking_category: string;
-        customer_name: string;
-        entry_type: string;
-        payment_method: PaymentMethod;
-        transaction_ref: string | null;
-        amount: number;
-      }>;
+      const payments = await db.payments.many(
+        { payment_date: within, is_voided: false },
+        { sort: { payment_date: -1, created_at: -1 } }
+      );
 
       let grossCollected = 0;
       let refunds = 0;
@@ -642,7 +448,7 @@ export function buildReportData(
           category: p.booking_category === 'VENUE' ? 'Venue' : 'Homestay',
           customerName: p.customer_name,
           entryType: p.entry_type,
-          method: PAYMENT_METHOD_LABELS[p.payment_method] || p.payment_method,
+          method: PAYMENT_METHOD_LABELS[p.payment_method as PaymentMethod] || p.payment_method,
           transactionRef: p.transaction_ref || '-',
           amount: p.entry_type === 'REFUND' ? -p.amount : p.amount,
         };
@@ -675,37 +481,20 @@ export function buildReportData(
     }
 
     case 'expenses': {
-      const expenses = db
-        .prepare(
-          `SELECT e.*, p.name as property_name, v.name as venue_name
-           FROM expenses e
-           LEFT JOIN properties p ON p.id = e.property_id
-           LEFT JOIN venues v ON v.id = e.venue_id
-           WHERE e.expense_date BETWEEN ? AND ?
-           ORDER BY e.expense_date DESC`
-        )
-        .all(startDate, endDate) as Array<{
-        expense_code: string;
-        expense_date: string;
-        category: ExpenseCategory;
-        title: string;
-        scope: string;
-        property_name: string | null;
-        venue_name: string | null;
-        vendor_name: string | null;
-        payment_method: PaymentMethod;
-        amount: number;
-      }>;
+      const expenses = await withNames(
+        db,
+        await db.expenses.many({ expense_date: within }, { sort: { expense_date: -1 } })
+      );
 
       const rows = expenses.map((e) => ({
         expenseCode: e.expense_code,
         expenseDate: e.expense_date,
-        category: EXPENSE_CATEGORY_LABELS[e.category] || e.category,
+        category: EXPENSE_CATEGORY_LABELS[e.category as ExpenseCategory] || e.category,
         title: e.title,
         scope: e.scope,
         linkedTo: e.property_name || e.venue_name || 'Business / Booking',
         vendor: e.vendor_name || '-',
-        method: PAYMENT_METHOD_LABELS[e.payment_method] || e.payment_method,
+        method: PAYMENT_METHOD_LABELS[e.payment_method as PaymentMethod] || e.payment_method,
         amount: roundMoney(e.amount),
       }));
 
@@ -734,7 +523,7 @@ export function buildReportData(
     }
 
     case 'net_profit': {
-      const prof = getProfitabilityAnalytics(db, { startDate, endDate, label: `${startDate} to ${endDate}` });
+      const prof = await getProfitabilityAnalytics(db, { startDate, endDate, label: `${startDate} to ${endDate}` });
       const rows = [
         {
           segment: 'Venue Operations',
@@ -802,52 +591,25 @@ export function buildReportData(
     }
 
     case 'cancelled_bookings': {
-      const rows: Array<Record<string, string | number>> = [];
-      const cvbs = db
-        .prepare(
-          `SELECT vb.*, v.name as venue_name FROM venue_bookings vb JOIN venues v ON v.id = vb.venue_id
-           WHERE vb.booking_status = 'CANCELLED' AND vb.event_date BETWEEN ? AND ?`
-        )
-        .all(startDate, endDate) as Array<Record<string, unknown>>;
-
-      for (const vb of cvbs) {
-        const totals = getPaymentTotalsForBooking(db, 'VENUE', String(vb.id));
-        rows.push({
-          bookingCode: String(vb.booking_code),
-          category: 'Venue',
-          asset: String(vb.venue_name),
-          customerName: String(vb.customer_name),
-          scheduleDate: String(vb.event_date),
-          originalAmount: roundMoney(Number(vb.agreed_amount)),
-          cancellationFee: roundMoney(Number(vb.cancellation_fee || 0)),
-          paidBeforeCancel: totals.totalPaid,
-          refunded: totals.totalRefunded,
-          reason: String(vb.cancellation_reason || '-'),
-        });
-      }
-
-      const chbs = db
-        .prepare(
-          `SELECT hb.*, p.name as property_name FROM homestay_bookings hb JOIN properties p ON p.id = hb.property_id
-           WHERE hb.booking_status = 'CANCELLED' AND hb.check_in_date BETWEEN ? AND ?`
-        )
-        .all(startDate, endDate) as Array<Record<string, unknown>>;
-
-      for (const hb of chbs) {
-        const totals = getPaymentTotalsForBooking(db, 'HOMESTAY', String(hb.id));
-        rows.push({
-          bookingCode: String(hb.booking_code),
-          category: 'Homestay',
-          asset: String(hb.property_name),
-          customerName: String(hb.customer_name),
-          scheduleDate: `${hb.check_in_date} -> ${hb.check_out_date}`,
-          originalAmount: roundMoney(Number(hb.agreed_price)),
-          cancellationFee: roundMoney(Number(hb.cancellation_fee || 0)),
-          paidBeforeCancel: totals.totalPaid,
-          refunded: totals.totalRefunded,
-          reason: String(hb.cancellation_reason || '-'),
-        });
-      }
+      const [venue, homestay] = await Promise.all([
+        db.venue_bookings.many({ booking_status: 'CANCELLED', event_date: within }),
+        db.homestay_bookings.many({ booking_status: 'CANCELLED', check_in_date: within }),
+      ]);
+      const rows = (await withNames(db, [...venue, ...homestay])).map((b) => {
+        const fin = bookingFinancials(b);
+        return {
+          bookingCode: b.booking_code,
+          category: b.event_date ? 'Venue' : 'Homestay',
+          asset: b.venue_name ?? b.property_name,
+          customerName: b.customer_name,
+          scheduleDate: b.event_date ?? `${b.check_in_date} -> ${b.check_out_date}`,
+          originalAmount: fin.agreedAmount,
+          cancellationFee: fin.effectiveRevenue,
+          paidBeforeCancel: fin.totalPaid,
+          refunded: fin.totalRefunded,
+          reason: b.cancellation_reason || '-',
+        };
+      });
 
       return {
         reportType,
@@ -887,7 +649,15 @@ export function resolveReportDates(
   endDate?: string
 ): { startDate: string; endDate: string } {
   const today = todayYmd();
-  if (startDate && endDate) return { startDate, endDate };
+  if (startDate || endDate) {
+    // These values end up in database queries and download file names, so they must be real dates.
+    if (!startDate || !endDate || !isValidYmd(startDate) || !isValidYmd(endDate)) {
+      throw new HttpError(400, 'Choose a valid start and end date');
+    }
+    if (endDate < startDate) throw new HttpError(400, 'End date must be on or after the start date');
+    if (diffDaysYmd(startDate, endDate) > 1100) throw new HttpError(400, 'Reports can cover at most three years');
+    return { startDate, endDate };
+  }
   if (reportType === 'daily_bookings') return { startDate: today, endDate: today };
   if (reportType === 'weekly_bookings') return { startDate: addDaysYmd(today, -6), endDate: today };
   const ym = today.slice(0, 7);

@@ -1,103 +1,107 @@
-import { DatabaseSync } from 'node:sqlite';
+import { z } from 'zod';
 import {
+  ALL_PERMISSIONS,
   DEFAULT_ROLE_PERMISSIONS,
   DEFAULT_SYSTEM_SETTINGS,
-  PermissionKey,
   RolePermissionsMatrix,
   SystemSettings,
   UserRole,
 } from '../../shared/types.js';
+import { Db } from '../db/connection.js';
 import { nowIso } from '../utils/dates.js';
 
-export function getSystemSettings(db: DatabaseSync): SystemSettings {
-  const rows = db.prepare('SELECT key, value_json FROM settings').all() as {
-    key: string;
-    value_json: string;
-  }[];
+const text = z.string().trim().max(300);
+const time = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Time must be HH:MM');
+const prefix = z.string().trim().regex(/^[A-Za-z0-9]{2,8}$/, 'Prefix must be 2–8 letters or numbers');
+const pct = z.coerce.number().min(0).max(100);
+const permissionRow = z.partialRecord(
+  z.enum(ALL_PERMISSIONS.map((p) => p.key) as [string, ...string[]]),
+  z.boolean()
+);
 
-  const map = new Map<string, unknown>();
-  for (const row of rows) {
-    try {
-      map.set(row.key, JSON.parse(row.value_json));
-    } catch {
-      // ignore malformed JSON
-    }
+export const SETTINGS_SCHEMAS = {
+  business: z
+    .object({
+      businessName: text.min(1),
+      tagline: text,
+      address: text,
+      phone: text,
+      email: text,
+      gstNumber: text,
+      currencySymbol: text,
+      currencyCode: text,
+      invoiceFooter: text,
+    })
+    .partial(),
+  venueSlots: z
+    .object({
+      morningStart: time,
+      morningEnd: time,
+      eveningStart: time,
+      eveningEnd: time,
+      fullDayStart: time,
+      fullDayEnd: time,
+      releaseNoShowSlot: z.boolean(),
+    })
+    .partial(),
+  homestayPolicy: z
+    .object({
+      defaultCheckInTime: time,
+      defaultCheckOutTime: time,
+      allowSameDayTurnover: z.boolean(),
+      weekendDays: z.array(z.number().int().min(0).max(6)).max(7),
+    })
+    .partial(),
+  noShowPolicy: z
+    .object({
+      charge: z.enum(['ADVANCE_ONLY', 'FULL_AMOUNT', 'FIXED_FEE']),
+      fixedFee: z.coerce.number().min(0),
+    })
+    .partial(),
+  tax: z.object({ enabled: z.boolean(), venueRatePct: pct, homestayRatePct: pct }).partial(),
+  bookingPrefixes: z.object({ venue: prefix, homestay: prefix, receipt: prefix, expense: prefix }).partial(),
+  rolePermissions: z
+    .object({
+      SUPER_ADMIN: permissionRow,
+      ADMINISTRATOR: permissionRow,
+      BOOKING_MANAGER: permissionRow,
+      ACCOUNTS_MANAGER: permissionRow,
+      STAFF: permissionRow,
+    })
+    .partial(),
+} satisfies Record<keyof SystemSettings, z.ZodType>;
+
+export async function getSystemSettings(db: Db): Promise<SystemSettings> {
+  const stored = new Map((await db.settings.many()).map((r) => [String(r.id), r.value ?? {}]));
+  const merged = {} as Record<string, unknown>;
+  for (const [key, defaults] of Object.entries(DEFAULT_SYSTEM_SETTINGS)) {
+    merged[key] = { ...defaults, ...(stored.get(key) as object | undefined) };
   }
 
-  const business = {
-    ...DEFAULT_SYSTEM_SETTINGS.business,
-    ...((map.get('business') as Partial<SystemSettings['business']>) || {}),
-  };
-  const venueSlots = {
-    ...DEFAULT_SYSTEM_SETTINGS.venueSlots,
-    ...((map.get('venueSlots') as Partial<SystemSettings['venueSlots']>) || {}),
-  };
-  const homestayPolicy = {
-    ...DEFAULT_SYSTEM_SETTINGS.homestayPolicy,
-    ...((map.get('homestayPolicy') as Partial<SystemSettings['homestayPolicy']>) || {}),
-  };
-  const bookingPrefixes = {
-    ...DEFAULT_SYSTEM_SETTINGS.bookingPrefixes,
-    ...((map.get('bookingPrefixes') as Partial<SystemSettings['bookingPrefixes']>) || {}),
-  };
-
-  const storedMatrix = (map.get('rolePermissions') as Partial<RolePermissionsMatrix>) || {};
-  const rolePermissions: RolePermissionsMatrix = {
-    SUPER_ADMIN: { ...DEFAULT_ROLE_PERMISSIONS.SUPER_ADMIN, ...(storedMatrix.SUPER_ADMIN || {}) },
-    ADMINISTRATOR: { ...DEFAULT_ROLE_PERMISSIONS.ADMINISTRATOR, ...(storedMatrix.ADMINISTRATOR || {}) },
-    BOOKING_MANAGER: { ...DEFAULT_ROLE_PERMISSIONS.BOOKING_MANAGER, ...(storedMatrix.BOOKING_MANAGER || {}) },
-    ACCOUNTS_MANAGER: { ...DEFAULT_ROLE_PERMISSIONS.ACCOUNTS_MANAGER, ...(storedMatrix.ACCOUNTS_MANAGER || {}) },
-    STAFF: { ...DEFAULT_ROLE_PERMISSIONS.STAFF, ...(storedMatrix.STAFF || {}) },
-  };
-  // Always keep Super Admin locked to full control so nobody locks themselves out
-  rolePermissions.SUPER_ADMIN = { ...DEFAULT_ROLE_PERMISSIONS.SUPER_ADMIN };
-
-  return {
-    business,
-    venueSlots,
-    homestayPolicy,
-    bookingPrefixes,
-    rolePermissions,
-  };
+  const matrix = (stored.get('rolePermissions') ?? {}) as Partial<RolePermissionsMatrix>;
+  merged.rolePermissions = Object.fromEntries(
+    (Object.keys(DEFAULT_ROLE_PERMISSIONS) as UserRole[]).map((role) => [
+      role,
+      // Super Admin always keeps full control so nobody can lock themselves out.
+      role === 'SUPER_ADMIN'
+        ? DEFAULT_ROLE_PERMISSIONS.SUPER_ADMIN
+        : { ...DEFAULT_ROLE_PERMISSIONS[role], ...matrix[role] },
+    ])
+  );
+  return merged as unknown as SystemSettings;
 }
 
-export function getPermissionsForRole(db: DatabaseSync, role: UserRole): Record<PermissionKey, boolean> {
-  const settings = getSystemSettings(db);
-  return settings.rolePermissions[role] || DEFAULT_ROLE_PERMISSIONS[role];
-}
-
-export function updateSystemSettingsSection(
-  db: DatabaseSync,
+export async function updateSystemSettingsSection(
+  db: Db,
   section: keyof SystemSettings,
-  value: unknown,
+  value: object,
   updatedBy: string | null
-): SystemSettings {
-  const now = nowIso();
-  const current = getSystemSettings(db);
-  let merged: unknown;
-
-  if (section === 'rolePermissions') {
-    const incoming = value as Partial<RolePermissionsMatrix>;
-    merged = {
-      ...current.rolePermissions,
-      ...incoming,
-      SUPER_ADMIN: { ...DEFAULT_ROLE_PERMISSIONS.SUPER_ADMIN },
-    };
-  } else {
-    merged = {
-      ...(current[section] as Record<string, unknown>),
-      ...(value as Record<string, unknown>),
-    };
-  }
-
-  db.prepare(
-    `INSERT INTO settings (key, value_json, updated_by, updated_at)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET
-       value_json = excluded.value_json,
-       updated_by = excluded.updated_by,
-       updated_at = excluded.updated_at`
-  ).run(section, JSON.stringify(merged), updatedBy, now);
-
+): Promise<SystemSettings> {
+  const current = await getSystemSettings(db);
+  await db.settings.upsert(section, {
+    value: { ...current[section], ...value },
+    updated_by: updatedBy,
+    updated_at: nowIso(),
+  });
   return getSystemSettings(db);
 }

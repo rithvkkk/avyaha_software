@@ -1,19 +1,19 @@
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
 
-export function hashPassword(password: string): string {
+const scrypt = promisify(crypto.scrypt) as (pw: string, salt: string, len: number) => Promise<Buffer>;
+
+export async function hashPassword(password: string): Promise<string> {
   const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
+  return `${salt}:${(await scrypt(password, salt, 64)).toString('hex')}`;
 }
 
-export function verifyPassword(password: string, storedHash: string): boolean {
-  const parts = storedHash.split(':');
-  if (parts.length !== 2) return false;
-  const [salt, originalHex] = parts;
-  const derived = crypto.scryptSync(password, salt, 64);
+export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
+  const [salt, originalHex] = storedHash.split(':');
+  if (!salt || !originalHex) return false;
+  const derived = await scrypt(password, salt, 64);
   const original = Buffer.from(originalHex, 'hex');
-  if (derived.length !== original.length) return false;
-  return crypto.timingSafeEqual(derived, original);
+  return derived.length === original.length && crypto.timingSafeEqual(derived, original);
 }
 
 export function generateToken(): string {
@@ -48,4 +48,9 @@ export function maskEmail(email: string | null | undefined): string {
   if (!domain) return '••••';
   const visible = user.slice(0, Math.min(2, user.length));
   return `${visible}•••@${domain}`;
+}
+
+/** Masked values ("••••1234") must never be written back over real contact details. */
+export function isMasked(value: string | null | undefined): boolean {
+  return Boolean(value && value.includes('•'));
 }
